@@ -1,4 +1,5 @@
 import Database from "@tauri-apps/plugin-sql";
+import { normalizeRecur, parseRecurJson, parseSkipDates } from "./recurrence.js";
 
 // The schema is created here (rather than only in the Rust-side migration)
 // so the app works the same in `tauri dev` and after a fresh install, and
@@ -32,6 +33,65 @@ const SCHEMA = `
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+
+  -- Planner events. start_at/end_at are LOCAL wall-clock strings
+  -- ("YYYY-MM-DDTHH:MM"), not UTC, so a 3pm event stays at 3pm. An all-day
+  -- event uses T00:00 on its first and last day (end_at is inclusive).
+  -- tags uses the same comma-separated format as notes, so the two share
+  -- one tag list and one set of tag colors. color is '' to follow the
+  -- first tag's color. reminders is a JSON array of "minutes before".
+  CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL DEFAULT '',
+    start_at TEXT NOT NULL,
+    end_at TEXT NOT NULL,
+    all_day INTEGER NOT NULL DEFAULT 0,
+    color TEXT NOT NULL DEFAULT '',
+    emoji TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    note_id INTEGER,
+    reminders TEXT NOT NULL DEFAULT '[15]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  -- The sticker book: each sticker is a processed PNG data URL (die-cut
+  -- outline already baked in), w/h are its pixel size so layouts know its
+  -- shape. sticker_placements are where stickers are stuck down: kind is
+  -- "note" (scope = note id, x = fraction of the note's width, y = pixels
+  -- from the top of the note), "month" (scope = day, x/y = fractions of
+  -- that day's cell) or "time" (scope = day, x = fraction of the column,
+  -- y = fraction of the 24 hours).
+  CREATE TABLE IF NOT EXISTS stickers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    data TEXT NOT NULL,
+    w INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS sticker_placements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sticker_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    size REAL NOT NULL DEFAULT 72,
+    rot REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+
+  -- Images placed in notes. The note body only stores a short
+  -- "-!IMG <id> <width>" line, so bodies (and search, previews, templates)
+  -- stay small; the picture itself lives here as a data URL.
+  CREATE TABLE IF NOT EXISTS images (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
 `;
 
 let dbPromise = null;
@@ -46,6 +106,7 @@ function getDb() {
       await addTagsColumnIfMissing(db);
       await addEarnedItemIdsColumnIfMissing(db);
       await addPinColumnsIfMissing(db);
+      await addEventRecurColumnsIfMissing(db);
       return db;
     });
   }
@@ -90,6 +151,19 @@ async function addPinColumnsIfMissing(db) {
   }
 }
 
+// Repeating events: `recur` is a JSON rule ('' = does not repeat) and
+// `skip_dates` lists single occurrences deleted from a series
+// (comma-separated YYYY-MM-DD). See recurrence.js.
+async function addEventRecurColumnsIfMissing(db) {
+  const columns = await db.select("PRAGMA table_info(events)");
+  if (!columns.some((c) => c.name === "recur")) {
+    await db.execute("ALTER TABLE events ADD COLUMN recur TEXT NOT NULL DEFAULT ''");
+  }
+  if (!columns.some((c) => c.name === "skip_dates")) {
+    await db.execute("ALTER TABLE events ADD COLUMN skip_dates TEXT NOT NULL DEFAULT ''");
+  }
+}
+
 export async function listNotes() {
   const db = await getDb();
   return db.select(
@@ -116,9 +190,124 @@ export async function updateNote(id, title, body, tags, earnedItemIds = "") {
   );
 }
 
+// Creates a note with content already filled in (used by the Planner's
+// "Meeting notes" button, which starts the note titled after the event).
+export async function createNoteWith(title, body, tags) {
+  const db = await getDb();
+  const now = new Date().toISOString();
+  const result = await db.execute(
+    "INSERT INTO notes (title, body, tags, earned_item_ids, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6)",
+    [title || "Untitled note", body || "", tags || "", "", now, now]
+  );
+  return result.lastInsertId;
+}
+
 export async function deleteNote(id) {
   const db = await getDb();
   await db.execute("DELETE FROM notes WHERE id = $1", [id]);
+  // An event linked to this note just loses the link, not the event.
+  await db.execute("UPDATE events SET note_id = NULL WHERE note_id = $1", [id]);
+  // Stickers stuck on the note go with it.
+  await db.execute("DELETE FROM sticker_placements WHERE kind = 'note' AND scope = $1", [String(id)]);
+}
+
+// ---- Note images ----------------------------------------------------------
+
+export async function saveImage(dataUrl) {
+  const db = await getDb();
+  const result = await db.execute(
+    "INSERT INTO images (data, created_at) VALUES ($1, $2)",
+    [dataUrl, new Date().toISOString()]
+  );
+  return result.lastInsertId;
+}
+
+export async function getImage(id) {
+  const db = await getDb();
+  const rows = await db.select("SELECT data FROM images WHERE id = $1", [id]);
+  return rows[0]?.data ?? null;
+}
+
+// Deletes images no note or template points at anymore (an image block
+// that was removed, or a deleted note). Run once at startup, when every
+// edit has already been saved.
+export async function cleanupOrphanImages() {
+  const db = await getDb();
+  const used = new Set();
+  for (const table of ["notes", "templates"]) {
+    const rows = await db.select(`SELECT body FROM ${table} WHERE body LIKE '%-!IMG %'`);
+    for (const row of rows) {
+      for (const m of row.body.matchAll(/^-!IMG (\d+)/gm)) used.add(Number(m[1]));
+    }
+  }
+  const all = await db.select("SELECT id FROM images");
+  for (const { id } of all) {
+    if (!used.has(Number(id))) await db.execute("DELETE FROM images WHERE id = $1", [id]);
+  }
+}
+
+// ---- Planner events -------------------------------------------------------
+
+function eventFromRow(row) {
+  let reminders = [15];
+  try {
+    const parsed = JSON.parse(row.reminders);
+    if (Array.isArray(parsed)) reminders = parsed;
+  } catch {
+    // keep the default
+  }
+  return {
+    ...row,
+    all_day: !!row.all_day,
+    reminders,
+    recur: parseRecurJson(row.recur),
+    skip_dates: parseSkipDates(row.skip_dates),
+  };
+}
+
+export async function listEvents() {
+  const db = await getDb();
+  const rows = await db.select("SELECT * FROM events ORDER BY start_at ASC");
+  return rows.map(eventFromRow);
+}
+
+// Inserts a new event (no id) or updates an existing one; returns its id.
+export async function saveEvent(ev) {
+  const db = await getDb();
+  const now = new Date().toISOString();
+  const recurRule = ev.recur ? normalizeRecur(ev.recur) : null;
+  const recurJson = recurRule ? JSON.stringify(recurRule) : "";
+  const params = [
+    ev.title || "",
+    ev.start_at,
+    ev.end_at,
+    ev.all_day ? 1 : 0,
+    ev.color || "",
+    ev.emoji || "",
+    ev.tags || "",
+    ev.description || "",
+    ev.note_id ?? null,
+    JSON.stringify(Array.isArray(ev.reminders) ? ev.reminders : [15]),
+    recurJson,
+    (ev.skip_dates || []).join(","),
+  ];
+  if (ev.id) {
+    await db.execute(
+      "UPDATE events SET title = $1, start_at = $2, end_at = $3, all_day = $4, color = $5, emoji = $6, tags = $7, description = $8, note_id = $9, reminders = $10, recur = $11, skip_dates = $12, updated_at = $13 WHERE id = $14",
+      [...params, now, ev.id]
+    );
+    return ev.id;
+  }
+  const result = await db.execute(
+    "INSERT INTO events (title, start_at, end_at, all_day, color, emoji, tags, description, note_id, reminders, recur, skip_dates, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+    [...params, now, now]
+  );
+  return result.lastInsertId;
+}
+
+export async function deleteEvent(id) {
+  const db = await getDb();
+  await db.execute("DELETE FROM events WHERE id = $1", [id]);
 }
 
 // ---- Pinning ------------------------------------------------------------
@@ -220,6 +409,12 @@ const APP_STATE_DEFAULTS = {
   // since there's no static catalog entry for App/NoteEditor to look one
   // up in.
   customPets: [],
+  // One color per tag, app-wide (lowercased tag -> "#rrggbb"). A tag with
+  // no entry here uses a stable default from planner.js's TAG_PALETTE.
+  tagColors: {},
+  // Holo-Pet needs, per pet id: { fedAt, playedAt } (ISO times). A pet gets
+  // hungry / wants to play once enough time has passed since the last one.
+  petNeeds: {},
 };
 
 export async function getAppState() {
@@ -262,26 +457,87 @@ function splitTags(tagString) {
     .filter(Boolean);
 }
 
+// Notes and Planner events share one tag list, so renaming or deleting a
+// tag rewrites both tables.
+const TAGGED_TABLES = ["notes", "events"];
+
 export async function renameTagEverywhere(oldTag, newTag) {
   const db = await getDb();
-  const rows = await db.select("SELECT id, tags FROM notes WHERE tags != ''");
-  for (const row of rows) {
-    const tags = splitTags(row.tags);
-    if (!tags.some((t) => t.toLowerCase() === oldTag.toLowerCase())) continue;
-    const renamed = tags.map((t) => (t.toLowerCase() === oldTag.toLowerCase() ? newTag : t));
-    // De-dupe in case the new name collides with a tag already on this note.
-    const deduped = [...new Set(renamed)];
-    await db.execute("UPDATE notes SET tags = $1 WHERE id = $2", [deduped.join(","), row.id]);
+  for (const table of TAGGED_TABLES) {
+    const rows = await db.select(`SELECT id, tags FROM ${table} WHERE tags != ''`);
+    for (const row of rows) {
+      const tags = splitTags(row.tags);
+      if (!tags.some((t) => t.toLowerCase() === oldTag.toLowerCase())) continue;
+      const renamed = tags.map((t) => (t.toLowerCase() === oldTag.toLowerCase() ? newTag : t));
+      // De-dupe in case the new name collides with a tag already on this row.
+      const deduped = [...new Set(renamed)];
+      await db.execute(`UPDATE ${table} SET tags = $1 WHERE id = $2`, [deduped.join(","), row.id]);
+    }
   }
 }
 
 export async function deleteTagEverywhere(tag) {
   const db = await getDb();
-  const rows = await db.select("SELECT id, tags FROM notes WHERE tags != ''");
-  for (const row of rows) {
-    const tags = splitTags(row.tags);
-    if (!tags.some((t) => t.toLowerCase() === tag.toLowerCase())) continue;
-    const remaining = tags.filter((t) => t.toLowerCase() !== tag.toLowerCase());
-    await db.execute("UPDATE notes SET tags = $1 WHERE id = $2", [remaining.join(","), row.id]);
+  for (const table of TAGGED_TABLES) {
+    const rows = await db.select(`SELECT id, tags FROM ${table} WHERE tags != ''`);
+    for (const row of rows) {
+      const tags = splitTags(row.tags);
+      if (!tags.some((t) => t.toLowerCase() === tag.toLowerCase())) continue;
+      const remaining = tags.filter((t) => t.toLowerCase() !== tag.toLowerCase());
+      await db.execute(`UPDATE ${table} SET tags = $1 WHERE id = $2`, [remaining.join(","), row.id]);
+    }
   }
+}
+
+
+// ---- Stickers ---------------------------------------------------------------
+
+export async function listStickers() {
+  const db = await getDb();
+  return db.select("SELECT id, name, data, w, h FROM stickers ORDER BY id ASC");
+}
+
+export async function addSticker({ name, data, w, h }) {
+  const db = await getDb();
+  const result = await db.execute(
+    "INSERT INTO stickers (name, data, w, h, created_at) VALUES ($1, $2, $3, $4, $5)",
+    [name || "", data, Math.round(w || 0), Math.round(h || 0), new Date().toISOString()]
+  );
+  return result.lastInsertId;
+}
+
+// Deleting a sticker from the book also peels every copy of it off the pages.
+export async function deleteSticker(id) {
+  const db = await getDb();
+  await db.execute("DELETE FROM sticker_placements WHERE sticker_id = $1", [id]);
+  await db.execute("DELETE FROM stickers WHERE id = $1", [id]);
+}
+
+export async function listPlacements() {
+  const db = await getDb();
+  return db.select(
+    "SELECT id, sticker_id, kind, scope, x, y, size, rot FROM sticker_placements ORDER BY id ASC"
+  );
+}
+
+export async function addPlacement(p) {
+  const db = await getDb();
+  const result = await db.execute(
+    "INSERT INTO sticker_placements (sticker_id, kind, scope, x, y, size, rot, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    [p.sticker_id, p.kind, String(p.scope), p.x, p.y, p.size ?? 72, p.rot ?? 0, new Date().toISOString()]
+  );
+  return result.lastInsertId;
+}
+
+export async function updatePlacement(id, p) {
+  const db = await getDb();
+  await db.execute(
+    "UPDATE sticker_placements SET kind = $1, scope = $2, x = $3, y = $4, size = $5, rot = $6 WHERE id = $7",
+    [p.kind, String(p.scope), p.x, p.y, p.size, p.rot, id]
+  );
+}
+
+export async function deletePlacement(id) {
+  const db = await getDb();
+  await db.execute("DELETE FROM sticker_placements WHERE id = $1", [id]);
 }

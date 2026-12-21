@@ -1,6 +1,12 @@
 <script>
-  import { PET_CREDITS } from "./gamification.js";
-  import { onDestroy } from "svelte";
+  import {
+    PET_CREDITS,
+    HUNGRY_AFTER_MS,
+    BORED_AFTER_MS,
+    PET_NEED_BONUS,
+    NEED_SAYINGS,
+  } from "./gamification.js";
+  import { onDestroy, untrack } from "svelte";
 
   // Renders the "Holo-Pets" square frame pinned to the bottom-right of the
   // app. Lives in App.svelte (not NoteEditor) so it survives note switches
@@ -24,13 +30,46 @@
     onSetActivePet,
     onToggleWindow,
     onEarnCredits,
+    // { [petId]: { fedAt, playedAt } } — when each pet was last fed/played
+    // with (persisted by App), which is what makes it hungry or bored.
+    petNeeds = {},
+    onPetCare,
+    // { id, text } — something the pet should say right now (e.g. the
+    // timer finishing). A new id makes it speak.
+    announcement = null,
   } = $props();
+
+  // ---- Needs: hungry / wants to play --------------------------------------
+  let nowTick = $state(Date.now());
+  const needTicker = setInterval(() => (nowTick = Date.now()), 20000);
+
+  function needsFor(pet) {
+    const entry = pet ? petNeeds?.[pet.id] : null;
+    if (!entry) return { hungry: false, bored: false, food: 1, fun: 1 };
+    const sinceFed = nowTick - (Date.parse(entry.fedAt) || nowTick);
+    const sincePlay = nowTick - (Date.parse(entry.playedAt) || nowTick);
+    return {
+      hungry: sinceFed >= HUNGRY_AFTER_MS,
+      bored: sincePlay >= BORED_AFTER_MS,
+      food: Math.max(0, Math.min(1, 1 - sinceFed / HUNGRY_AFTER_MS)),
+      fun: Math.max(0, Math.min(1, 1 - sincePlay / BORED_AFTER_MS)),
+    };
+  }
 
   let activeIndex = $derived.by(() => {
     const i = ownedPets.findIndex((p) => p.id === activePetId);
     return i === -1 ? 0 : i;
   });
   let currentPet = $derived(ownedPets[activeIndex] ?? null);
+  let needs = $derived(needsFor(currentPet));
+  // Any owned pet asking for something — shown on the collapsed dock button
+  // so you notice even with the pet hidden.
+  let anyNeedIcon = $derived.by(() => {
+    const all = ownedPets.map(needsFor);
+    if (all.some((n) => n.hungry)) return "🍖";
+    if (all.some((n) => n.bored)) return "🧸";
+    return null;
+  });
 
   function step(delta) {
     if (ownedPets.length === 0) return;
@@ -62,6 +101,11 @@
 
   function linesFor(category) {
     const s = currentPet?.sayings;
+    if (category === "hungry" || category === "bored") {
+      if (s && !Array.isArray(s) && s[category]?.length) return s[category];
+      if (currentPet?.needSayings?.[category]?.length) return currentPet.needSayings[category];
+      return NEED_SAYINGS[category];
+    }
     if (!s) return [];
     if (Array.isArray(s)) return s;
     return s[category]?.length ? s[category] : s.idle ?? [];
@@ -72,7 +116,13 @@
   // pet sitting there not being interacted with still looks alive. Feeding
   // or playing switches the mood for a few seconds, then it drifts back to
   // idle on its own. ----
-  let petMood = $state("idle");
+  // A short-lived mood from an interaction (playing → "playful" for a few
+  // seconds); otherwise the pet shows how it feels: its hungry art while
+  // hungry, playful art while it wants to play, idle art when content.
+  let transientMood = $state(null);
+  let petMood = $derived(
+    transientMood ?? (needs.hungry ? "hungry" : needs.bored ? "playful" : "idle")
+  );
   let frameIndex = $state(0);
   let frameTimer;
   let moodRevertTimer;
@@ -108,12 +158,12 @@
   }
 
   function setMood(mood, revertAfterMs = null) {
-    petMood = mood;
+    transientMood = mood;
     frameIndex = 0;
     clearTimeout(moodRevertTimer);
     if (revertAfterMs) {
       moodRevertTimer = setTimeout(() => {
-        petMood = "idle";
+        transientMood = null;
         frameIndex = 0;
         scheduleFrameChange();
       }, revertAfterMs);
@@ -124,11 +174,15 @@
   function sayRandomLine(category = "idle") {
     const lines = linesFor(category);
     if (!lines || lines.length === 0) return;
-    speech = lines[Math.floor(Math.random() * lines.length)];
+    say(lines[Math.floor(Math.random() * lines.length)], category === "hungry" || category === "bored" ? 3200 : 1800);
+  }
+
+  function say(text, ms = 1800) {
+    speech = text;
     clearTimeout(speechTimer);
     speechTimer = setTimeout(() => {
       speech = "";
-    }, 1800);
+    }, ms);
   }
 
   // ---- Idle chatter: pets say something on their own now and then, not
@@ -141,9 +195,15 @@
   function scheduleIdleSpeech() {
     clearTimeout(idleTimer);
     if (!currentPet || !windowVisible) return;
-    const delay = 9000 + Math.random() * 14000; // ~9-23s
+    // A pet that wants something asks about it instead of idle chatter.
+    // untrack: reading needs here must not make the calling effect re-run
+    // (and reset this timer) every time the needs clock ticks.
+    const needy = untrack(() => needs.hungry || needs.bored);
+    const delay = needy
+      ? 30000 + Math.random() * 25000 // ~30-55s
+      : 9000 + Math.random() * 14000; // ~9-23s
     idleTimer = setTimeout(() => {
-      sayRandomLine("idle");
+      sayRandomLine(needs.hungry ? "hungry" : needs.bored ? "bored" : "idle");
       scheduleIdleSpeech();
     }, delay);
   }
@@ -163,14 +223,62 @@
     // pet happened to be showing, and (re)starts frame cycling for
     // whichever pet is now active.
     currentPet;
-    clearTimeout(moodRevertTimer);
-    petMood = "idle";
-    frameIndex = 0;
-    scheduleFrameChange();
+    // Only a pet switch should re-run this — not a mood change (which would
+    // cut a "playful" moment short by resetting it right away).
+    untrack(() => {
+      clearTimeout(moodRevertTimer);
+      transientMood = null;
+      frameIndex = 0;
+      scheduleFrameChange();
+    });
     return () => clearTimeout(frameTimer);
   });
 
+  // When the mood itself changes (getting hungry, playtime, back to idle),
+  // restart frame cycling for that mood's own set of pictures.
+  $effect(() => {
+    petMood;
+    untrack(() => {
+      frameIndex = 0;
+      scheduleFrameChange();
+    });
+  });
+
+  // The moment a pet becomes hungry or bored, it says so right away (and
+  // bounces), rather than waiting for its next chatter slot.
+  let prevHungry = false;
+  let prevBored = false;
+  let prevNeedPetId = null;
+  $effect(() => {
+    const h = needs.hungry;
+    const b = needs.bored;
+    const id = currentPet?.id ?? null;
+    const switched = id !== prevNeedPetId;
+    const becameHungry = h && (!prevHungry || switched);
+    const becameBored = b && (!prevBored || switched);
+    prevHungry = h;
+    prevBored = b;
+    prevNeedPetId = id;
+    if (!windowVisible || !currentPet) return;
+    if (becameHungry || becameBored) {
+      sayRandomLine(becameHungry ? "hungry" : "bored");
+      bounce();
+    }
+  });
+
+  // Something the app wants the pet to announce (e.g. "time's up!").
+  let lastAnnouncementId = null;
+  $effect(() => {
+    const a = announcement;
+    if (!a || a.id === lastAnnouncementId) return;
+    lastAnnouncementId = a.id;
+    if (!windowVisible || !currentPet) return;
+    say(a.text, 3500);
+    bounce();
+  });
+
   onDestroy(() => {
+    clearInterval(needTicker);
     clearTimeout(idleTimer);
     clearTimeout(speechTimer);
     clearTimeout(frameTimer);
@@ -179,7 +287,19 @@
 
   // Shared by petting/feeding/playing — only the saying category and the
   // floating emoji differ between them.
-  function interact(category, emoji) {
+  function bounce() {
+    petting = false;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        petting = true;
+        setTimeout(() => {
+          petting = false;
+        }, 420);
+      });
+    });
+  }
+
+  function interact(category, emoji, bonus = 0) {
     if (!currentPet) return;
 
     // Restart the bounce animation even on a rapid re-click: toggling the
@@ -198,9 +318,10 @@
       });
     });
 
-    onEarnCredits?.(PET_CREDITS);
+    const amount = PET_CREDITS + bonus;
+    onEarnCredits?.(amount);
     const popId = ++fxSeq;
-    creditPops = [...creditPops, { id: popId }];
+    creditPops = [...creditPops, { id: popId, amount }];
     setTimeout(() => {
       creditPops = creditPops.filter((p) => p.id !== popId);
     }, 850);
@@ -230,16 +351,20 @@
   }
 
   function handlePet() {
-    interact("pet", "💗");
+    // Petting a pet that wants something reminds you what it wants.
+    interact(needs.hungry ? "hungry" : needs.bored ? "bored" : "pet", "💗");
   }
 
   function handleFeed() {
-    interact("fed", "🍖");
-    setMood("hungry", 4000);
+    const wasHungry = needs.hungry;
+    interact("fed", "🍖", wasHungry ? PET_NEED_BONUS : 0);
+    onPetCare?.(currentPet.id, "fed");
   }
 
   function handlePlay() {
-    interact("played", "🧸");
+    const wasBored = needs.bored;
+    interact("played", "🧸", wasBored ? PET_NEED_BONUS : 0);
+    onPetCare?.(currentPet.id, "played");
     setMood("playful", 4000);
   }
 </script>
@@ -253,6 +378,9 @@
       onclick={onToggleWindow}
     >
       {windowVisible ? "▾" : "▸"} Holo-Pets
+      {#if anyNeedIcon && (!windowVisible || !(needs.hungry || needs.bored))}
+        <span class="toggle-need" title="A pet wants something">{anyNeedIcon}!</span>
+      {/if}
     </button>
 
     {#if windowVisible && currentPet}
@@ -372,14 +500,20 @@
             >
           {/each}
           {#each creditPops as p (p.id)}
-            <span class="pet-credit-pop" aria-hidden="true">+{PET_CREDITS}</span>
+            <span class="pet-credit-pop" aria-hidden="true">+{p.amount}</span>
           {/each}
+          {#if needs.hungry || needs.bored}
+            <span class="need-badge" title={needs.hungry ? "Hungry — feed me!" : "Bored — play with me!"}>
+              {needs.hungry ? "🍖" : "🧸"}
+            </span>
+          {/if}
         </button>
 
         <button
           type="button"
           class="pet-action-btn pet-action-feed"
-          title={`Feed ${currentPet.name}`}
+          class:needed={needs.hungry}
+          title={needs.hungry ? `${currentPet.name} is hungry!` : `Feed ${currentPet.name}`}
           onclick={handleFeed}
         >
           <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
@@ -402,7 +536,8 @@
         <button
           type="button"
           class="pet-action-btn pet-action-play"
-          title={`Play with ${currentPet.name}`}
+          class:needed={needs.bored}
+          title={needs.bored ? `${currentPet.name} wants to play!` : `Play with ${currentPet.name}`}
           onclick={handlePlay}
         >
           <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
@@ -436,6 +571,16 @@
         </div>
       </div>
       <p class="pet-name">{currentPet.name}</p>
+      <div class="pet-meters" title="Food and fun — feed and play to fill them back up">
+        <span class="meter" class:low={needs.hungry}>
+          <span class="meter-icon">🍖</span>
+          <span class="meter-bar"><span class="meter-fill" style="width: {Math.round(needs.food * 100)}%"></span></span>
+        </span>
+        <span class="meter" class:low={needs.bored}>
+          <span class="meter-icon">🧸</span>
+          <span class="meter-bar"><span class="meter-fill" style="width: {Math.round(needs.fun * 100)}%"></span></span>
+        </span>
+      </div>
     {/if}
   </div>
 {/if}
@@ -854,5 +999,101 @@
   @keyframes bot-blink {
     0%, 49% { opacity: 1; }
     50%, 100% { opacity: 0.25; }
+  }
+  /* ---- Needs ---- */
+  .toggle-need {
+    margin-left: 4px;
+    display: inline-block;
+    animation: need-wiggle 1.2s ease-in-out infinite;
+  }
+
+  .need-badge {
+    position: absolute;
+    top: -10px;
+    left: -10px;
+    width: 26px;
+    height: 26px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    background: #262626;
+    border: 1px solid var(--accent, #444);
+    font-size: 0.8rem;
+    box-shadow: 0 0 10px color-mix(in srgb, var(--accent, #fff) 50%, transparent);
+    animation: need-wiggle 1.2s ease-in-out infinite;
+    pointer-events: none;
+  }
+
+  @keyframes need-wiggle {
+    0%, 100% { transform: translateY(0) rotate(0deg); }
+    25% { transform: translateY(-3px) rotate(-10deg); }
+    75% { transform: translateY(-3px) rotate(10deg); }
+  }
+
+  .pet-action-btn.needed {
+    border-color: var(--accent, #ffb100);
+    animation: need-pulse 1.1s ease-in-out infinite;
+  }
+
+  .pet-action-btn.needed::after {
+    content: "!";
+    position: absolute;
+    top: -6px;
+    right: -4px;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: #ff4d6b;
+    color: #fff;
+    font-size: 0.6rem;
+    font-weight: 800;
+    line-height: 13px;
+    text-align: center;
+  }
+
+  @keyframes need-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent, #ffb100) 70%, transparent); }
+    50% { box-shadow: 0 0 0 6px transparent; }
+  }
+
+  .pet-meters {
+    display: flex;
+    gap: 8px;
+    margin-top: -2px;
+  }
+
+  .meter {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .meter-icon {
+    font-size: 0.6rem;
+  }
+
+  .meter-bar {
+    width: 30px;
+    height: 4px;
+    border-radius: 2px;
+    background: #2a2a2a;
+    overflow: hidden;
+  }
+
+  .meter-fill {
+    display: block;
+    height: 100%;
+    border-radius: 2px;
+    background: var(--accent, #0f8983);
+    transition: width 0.6s ease;
+  }
+
+  .meter.low .meter-fill {
+    background: #ff4d6b;
+  }
+
+  .meter.low .meter-bar {
+    animation: need-pulse 1.1s ease-in-out infinite;
   }
 </style>

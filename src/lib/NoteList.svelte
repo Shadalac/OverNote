@@ -1,4 +1,7 @@
 <script>
+  import TabSwitch from "./TabSwitch.svelte";
+  import { tagColor } from "./planner.js";
+
   let {
     notes,
     selectedId,
@@ -10,6 +13,8 @@
     onDeleteTemplate,
     onTogglePin,
     onReorderPinned,
+    tagColors = {},
+    onSwitchTab,
   } = $props();
 
   let searchQuery = $state("");
@@ -100,7 +105,7 @@
       if (!query) return true;
       return (
         note.title.toLowerCase().includes(query) ||
-        note.body.toLowerCase().includes(query) ||
+        note.body.replace(/^-!IMG .*$/gm, "").toLowerCase().includes(query) ||
         parseTags(note.tags).some((t) => t.toLowerCase().includes(query))
       );
     })
@@ -165,9 +170,15 @@
   function preview(body) {
     // Swap markdown-style checklist markup for a plain glyph so the sidebar
     // preview reads naturally instead of showing raw "- [ ] " syntax.
+    // Also hides the body's bookkeeping lines (item ids, due dates), shows
+    // an image as a small icon, and drops highlight markers.
     const cleaned = body
-      .replace(/^- \[ \] /gm, "☐ ")
-      .replace(/^- \[x\] /gm, "☑ ");
+      .replace(/^-@(ID|DUE) .*$\n?/gm, "")
+      .replace(/^-!IMG .*$/gm, "🖼")
+      .replace(/^-# /gm, "")
+      .replace(/==\{[a-z]\}([\s\S]*?)==/g, "$1")
+      .replace(/^\t*- \[ \] /gm, "☐ ")
+      .replace(/^\t*- \[x\] /gm, "☑ ");
     const trimmed = cleaned.trim();
     return trimmed.length > 60 ? trimmed.slice(0, 60) + "…" : trimmed;
   }
@@ -185,6 +196,8 @@
     <h1>(OverNote_)</h1>
     <button class="new-btn" onclick={openNewModal} title="New note">+</button>
   </div>
+
+  <TabSwitch active="notes" onSwitch={onSwitchTab} />
 
   <div class="search-row">
     <input
@@ -204,6 +217,7 @@
           class:active={activeTag === tag}
           onclick={() => toggleTag(tag)}
         >
+          <i class="tag-filter-dot" style:background={tagColor(tag, tagColors)}></i>
           {tag}
         </button>
       {/each}
@@ -785,5 +799,14 @@
 
   .modal-delete:hover {
     background: #dc2626;
+  }
+
+  .tag-filter-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    margin-right: 5px;
+    border-radius: 50%;
+    vertical-align: middle;
   }
 </style>

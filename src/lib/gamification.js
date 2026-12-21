@@ -8,6 +8,34 @@ export const CHECKLIST_CREATE_CREDITS = 10;
 export const ITEM_COMPLETE_CREDITS = 5;
 export const PET_CREDITS = 1;
 
+// ---- Holo-Pet needs ---------------------------------------------------------
+// A pet gets hungry this long after it was last fed, and wants to play this
+// long after it was last played with. Feeding/playing while it's asking
+// pays a bonus on top of the usual PET_CREDITS.
+export const HUNGRY_AFTER_MS = 2 * 60 * 60 * 1000; // 2 hours
+export const BORED_AFTER_MS = 90 * 60 * 1000; // 90 minutes
+export const PET_NEED_BONUS = 3;
+
+// What a pet says when it wants something, used for any pet that doesn't
+// have its own lines for it (built-in pets have their own `needSayings`;
+// custom pets can write their own in Settings).
+export const NEED_SAYINGS = {
+  hungry: [
+    "I'm hungry! 🍖",
+    "*tummy rumbles*",
+    "snack time? pleeease?",
+    "feed me pls 🥺",
+    "so... hungry...",
+  ],
+  bored: [
+    "play with me! 🧸",
+    "I'm booored~",
+    "wanna play??",
+    "*nudges the toy at you*",
+    "let's play a game!",
+  ],
+};
+
 // Buying a slot to create your own custom pet (name + uploaded image) — see
 // "Custom pets" below. Priced in the same range as the built-in pets.
 export const CUSTOM_PET_COST = 150;
@@ -82,6 +110,10 @@ export const PETS_CATALOG = [
     kind: "orb",
     gifUrl: null,
     blurb: "A curious orb of soft light.",
+    needSayings: {
+      hungry: ["glim... running low on glow... 🍖", "*flickers hungrily*", "need... light-snack~"],
+      bored: ["shimmer-chase? 🧸", "*bounces around you*", "glo glo... play?"],
+    },
     sayings: [
       "shhh-lume~",
       "glim... glim...",
@@ -108,6 +140,10 @@ export const PETS_CATALOG = [
     kind: "fox",
     gifUrl: null,
     blurb: "An energetic cat-like holo.",
+    needSayings: {
+      hungry: ["mrrrow! food! 🍖", "*paws at the bowl*", "nyip... hungry..."],
+      bored: ["*pounces at the toy* 🧸", "mrrp? play?", "zoomies time!!"],
+    },
     sayings: [
       "mrowp!",
       "prrt prrt!",
@@ -130,6 +166,10 @@ export const PETS_CATALOG = [
     kind: "moth",
     gifUrl: null,
     blurb: "A flickering digital moth.",
+    needSayings: {
+      hungry: ["bzzt... fuel low 🍖", "*flutters at the snack*", "blip... hungry... blip"],
+      bored: ["flit-flit? play? 🧸", "*circles the toy*", "zzt zzt, game time!"],
+    },
     sayings: [
       "blip bliiip boop",
       "flrrp-zzt",
@@ -151,6 +191,10 @@ export const PETS_CATALOG = [
     kind: "bot",
     gifUrl: null,
     blurb: "A bot-like holo.",
+    needSayings: {
+      hungry: ["LOW BATTERY 🍖", "*grumbling gears*", "beep... refuel request"],
+      bored: ["boredom.exe running 🧸", "*spins hopefully*", "play-mode: ready?"],
+    },
     sayings: [
       "beep-boop-beep",
       "whirr-click!",

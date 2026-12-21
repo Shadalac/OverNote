@@ -1,10 +1,16 @@
 <script>
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { check as checkForUpdate } from "@tauri-apps/plugin-updater";
   import { relaunch } from "@tauri-apps/plugin-process";
   import NoteList from "./lib/NoteList.svelte";
   import NoteEditor from "./lib/NoteEditor.svelte";
   import PetWindow from "./lib/PetWindow.svelte";
+  import Planner from "./lib/Planner.svelte";
+  import TimerWidget from "./lib/TimerWidget.svelte";
+  import ReminderToasts from "./lib/ReminderToasts.svelte";
+  import StickerGhost from "./lib/StickerGhost.svelte";
+  import StickerBook from "./lib/StickerBook.svelte";
+  import { loadStickers } from "./lib/stickerStore.js";
   import {
     listNotes,
     createNote,
@@ -21,8 +27,39 @@
     setAppState,
     setNotePinned,
     reorderPinnedNotes,
+    createNoteWith,
+    listEvents,
+    saveEvent,
+    deleteEvent,
+    cleanupOrphanImages,
   } from "./lib/db.js";
-  import { THEMES_CATALOG, PETS_CATALOG, CUSTOM_PET_COST, CUSTOM_PET_SAYINGS } from "./lib/gamification.js";
+  import {
+    THEMES_CATALOG,
+    PETS_CATALOG,
+    CUSTOM_PET_COST,
+    CUSTOM_PET_SAYINGS,
+    ITEM_COMPLETE_CREDITS,
+  } from "./lib/gamification.js";
+  import {
+    setTaskCheckedInBody,
+    setTaskDueInBody,
+    parseLocal,
+    MONTHS_SHORT,
+    extractTasks,
+    eventColor,
+    tagColor,
+    splitTags,
+  } from "./lib/planner.js";
+  import {
+    pollReminders,
+    snoozeAlert,
+    clearSnooze,
+    markPastRemindersFired,
+    getReminderPrefs,
+    alertSummary,
+  } from "./lib/reminders.js";
+  import { playTone, installAudioUnlock } from "./lib/sound.js";
+  import { sendOsNotification, appIsInFront, ensureNotifyPermission, applyCloseToTray } from "./lib/notify.js";
 
   let notes = $state([]);
   let templates = $state([]);
@@ -54,6 +91,212 @@
 
   let selectedNote = $derived(notes.find((n) => n.id === selectedId) ?? null);
 
+  // ---- Tabs: Notes | Planner ---------------------------------------------
+  let events = $state([]);
+  let editorRef = $state(null); // the mounted NoteEditor, for flushSave()
+
+  function loadActiveTab() {
+    try {
+      return localStorage.getItem("overnote-active-tab") === "planner" ? "planner" : "notes";
+    } catch {
+      return "notes";
+    }
+  }
+  let activeTab = $state(loadActiveTab());
+
+  function switchTab(tab) {
+    if (tab === activeTab) return;
+    // Save any keystrokes still waiting on the editor's debounce before it
+    // unmounts.
+    editorRef?.flushSave?.();
+    activeTab = tab;
+    try {
+      localStorage.setItem("overnote-active-tab", tab);
+    } catch {
+      // best-effort
+    }
+  }
+
+  function handleGlobalKeydown(e) {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+    if (e.key === "1") {
+      e.preventDefault();
+      switchTab("notes");
+    } else if (e.key === "2") {
+      e.preventDefault();
+      switchTab("planner");
+    }
+  }
+
+  async function refreshEvents() {
+    try {
+      events = await listEvents();
+    } catch (err) {
+      error = String(err);
+    }
+  }
+
+  async function handleSaveEvent(ev) {
+    const id = await saveEvent(ev);
+    // Reminders whose time has already passed count as seen, so making an
+    // event "in 10 minutes" doesn't instantly pop its 15-minute reminder.
+    markPastRemindersFired({ ...ev, id: ev.id ?? id });
+    await refreshEvents();
+    return id;
+  }
+
+  async function handleDeleteEvent(id) {
+    await deleteEvent(id);
+    await refreshEvents();
+  }
+
+  // Checking off a task from the Planner rewrites that checklist item in its
+  // note, and pays out the same one-time credit as checking it in the note.
+  async function handleToggleTask(task, checked) {
+    const note = notes.find((n) => n.id === task.noteId);
+    if (!note) return 0;
+    const body = setTaskCheckedInBody(note.body, task.itemId, checked);
+    const earned = (note.earned_item_ids || "").split(",").filter(Boolean);
+    let award = 0;
+    if (checked && !earned.includes(task.itemId)) {
+      earned.push(task.itemId);
+      award = ITEM_COMPLETE_CREDITS;
+    }
+    await handleChange(note.id, note.title, body, note.tags, earned.join(","));
+    if (award) handleEarnCredits(award);
+    return award;
+  }
+
+  async function handleMoveTask(task, due) {
+    const note = notes.find((n) => n.id === task.noteId);
+    if (!note) return;
+    const body = setTaskDueInBody(note.body, task.itemId, due);
+    await handleChange(note.id, note.title, body, note.tags, note.earned_item_ids || "");
+  }
+
+  function handleOpenNote(noteId) {
+    selectedId = noteId;
+    switchTab("notes");
+  }
+
+  // "Meeting notes" from an event: a new note titled after the event (and
+  // carrying its tags), linked back to it, opened in the Notes tab.
+  async function handleCreateNoteForEvent(ev) {
+    const start = parseLocal(ev.start_at) || new Date();
+    const title = `${MONTHS_SHORT[start.getMonth()]} ${start.getDate()} · ${ev.title || "Meeting"}`;
+    const noteId = await createNoteWith(title, "", ev.tags || "");
+    await saveEvent({ ...ev, note_id: noteId });
+    await Promise.all([refresh(), refreshEvents()]);
+    handleOpenNote(noteId);
+  }
+
+  // ---- Timer + pet announcements -------------------------------------------
+  let timerOpen = $state(false);
+  let petAnnouncement = $state(null); // { id, text }
+
+  function handleTimerDone(text) {
+    petAnnouncement = { id: Date.now(), text };
+    // If OverNote isn't in front (or is tucked in the tray), a Windows
+    // notification makes sure the timer is still noticed.
+    if (getReminderPrefs().os && !appIsInFront()) sendOsNotification("⏰ Timer", text.replace(/^⏰\s*/, ""));
+  }
+
+  // ---- Event / task reminders ----------------------------------------------
+  // pollReminders() (reminders.js) decides what just became due; here we show
+  // the cards, chime, tell the Holo-Pet, and send a Windows notification when
+  // the app isn't in front.
+  let reminderAlerts = $state([]);
+  let plannerFocus = $state(null); // { id, n, startMs } — asks the Planner to open an event (that day's occurrence if it repeats)
+
+  function colorForAlert(a) {
+    const tc = appState.tagColors || {};
+    if (a.kind === "event") {
+      const ev = events.find((e) => e.id === a.refId);
+      const c = ev ? eventColor(ev, tc) : a.colorHint || null;
+      if (c) return c;
+    }
+    if (a.colorHint) return a.colorHint;
+    const first = splitTags(a.tags)[0];
+    return first ? tagColor(first, tc) : null;
+  }
+
+  function checkReminders() {
+    if (loading) return;
+    const prefs = getReminderPrefs();
+    if (!prefs.on) return;
+    const fresh = pollReminders(events, extractTasks(notes));
+    if (fresh.length === 0) return;
+    const keys = new Set(fresh.map((a) => a.key));
+    reminderAlerts = [...reminderAlerts.filter((a) => !keys.has(a.key)), ...fresh];
+    if (prefs.sound) playTone("reminder");
+    const first = fresh[0];
+    const summary = alertSummary(first);
+    if (prefs.pet) {
+      const extra = fresh.length > 1 ? ` (+${fresh.length - 1} more)` : "";
+      petAnnouncement = { id: Date.now(), text: `🔔 ${first.emoji ? first.emoji + " " : ""}${summary}${extra}` };
+    }
+    if (prefs.os && !appIsInFront()) {
+      const body = fresh.length > 1 ? `${summary}\n+${fresh.length - 1} more` : summary;
+      sendOsNotification("OverNote reminder", body);
+    }
+  }
+
+  function handleSnoozeAlert(a, minutes) {
+    snoozeAlert(a, minutes);
+    reminderAlerts = reminderAlerts.filter((x) => x.key !== a.key);
+  }
+
+  function handleDismissAlert(a) {
+    clearSnooze(a.key);
+    reminderAlerts = reminderAlerts.filter((x) => x.key !== a.key);
+  }
+
+  function handleOpenAlert(a) {
+    reminderAlerts = reminderAlerts.filter((x) => x.key !== a.key);
+    if (a.kind === "task") {
+      if (a.noteId) handleOpenNote(a.noteId);
+    } else {
+      plannerFocus = { id: a.refId, n: Date.now(), startMs: a.startMs };
+      switchTab("planner");
+    }
+  }
+
+  $effect(() => {
+    // Re-check as soon as events or notes change (and when loading finishes).
+    void events;
+    void notes;
+    void loading;
+    untrack(() => checkReminders());
+  });
+
+  // ---- Holo-Pet needs ------------------------------------------------------
+  // Feeding / playing records the time, which resets that need.
+  function handlePetCare(petId, kind) {
+    const nowIso = new Date().toISOString();
+    const current = appState.petNeeds?.[petId] || { fedAt: nowIso, playedAt: nowIso };
+    const next = { ...current, [kind === "fed" ? "fedAt" : "playedAt"]: nowIso };
+    persistAppState({ petNeeds: { ...(appState.petNeeds || {}), [petId]: next } });
+  }
+
+  // Every owned pet starts out fed and played-with (from when it's first
+  // seen), so a brand-new pet isn't instantly hungry.
+  $effect(() => {
+    if (loading) return;
+    const needs = appState.petNeeds || {};
+    const missing = ownedPetEntries.filter((p) => !needs[p.id]);
+    if (missing.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const added = { ...needs };
+    for (const p of missing) added[p.id] = { fedAt: nowIso, playedAt: nowIso };
+    persistAppState({ petNeeds: added });
+  });
+
+  function handleSetTagColor(tag, color) {
+    persistAppState({
+      tagColors: { ...(appState.tagColors || {}), [tag.toLowerCase()]: color },
+    });
+  }
+
   // ---- Gamification: credits, unlocked themes, owned/visible pets --------
   //
   // Global (not per-note) progress, persisted in the database so it's
@@ -71,6 +314,8 @@
     activePetId: null,
     petsWindowVisible: true,
     customPets: [],
+    tagColors: {},
+    petNeeds: {},
   });
 
   // The Store/Settings UI wants full catalog entries (name, cost, art), not
@@ -124,9 +369,28 @@
   }
 
   onMount(async () => {
-    await Promise.all([refresh(), refreshTemplates(), refreshAppState()]);
+    await Promise.all([refresh(), refreshTemplates(), refreshAppState(), refreshEvents()]);
     loading = false;
+    // Tidy away pictures from deleted image blocks/notes (best-effort).
+    cleanupOrphanImages().catch(() => {});
     checkForAppUpdate();
+    loadStickers();
+
+    // Reminders: unlock audio on the first click, tell Rust about the
+    // close-to-tray setting, ask for notification permission once, and keep
+    // checking every few seconds (also when the window wakes up).
+    installAudioUnlock();
+    applyCloseToTray(getReminderPrefs().tray);
+    if (getReminderPrefs().os) ensureNotifyPermission();
+    const reminderTimer = setInterval(checkReminders, 10000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") checkReminders();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(reminderTimer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   });
 
   async function refreshAppState() {
@@ -296,15 +560,29 @@
 
   async function handleRenameTag(oldTag, newTag) {
     await renameTagEverywhere(oldTag, newTag);
-    await refresh();
+    // The tag keeps its color under its new name.
+    const colors = { ...(appState.tagColors || {}) };
+    const oldKey = oldTag.toLowerCase();
+    if (colors[oldKey]) {
+      colors[newTag.toLowerCase()] = colors[oldKey];
+      delete colors[oldKey];
+      persistAppState({ tagColors: colors });
+    }
+    await Promise.all([refresh(), refreshEvents()]);
   }
 
   async function handleDeleteTag(tag) {
     await deleteTagEverywhere(tag);
-    await refresh();
+    const colors = { ...(appState.tagColors || {}) };
+    if (colors[tag.toLowerCase()]) {
+      delete colors[tag.toLowerCase()];
+      persistAppState({ tagColors: colors });
+    }
+    await Promise.all([refresh(), refreshEvents()]);
   }
 
   function handleSelect(id) {
+    if (id !== selectedId) editorRef?.flushSave?.();
     selectedId = id;
   }
 
@@ -357,17 +635,22 @@
   }
 </script>
 
+<svelte:window onkeydown={handleGlobalKeydown} />
+
 <main>
   {#if error}
     <div class="error">Something went wrong: {error}</div>
   {:else if loading}
     <div class="loading">Loading…</div>
   {:else}
-    <div class="layout" style="grid-template-columns: {sidebarVisible ? '280px' : '0px'} 1fr">
+    <div
+      class="layout"
+      style="grid-template-columns: {activeTab === 'planner' ? '1fr' : `${sidebarVisible ? '280px' : '0px'} 1fr`}"
+    >
       <button
         type="button"
         class="sidebar-toggle"
-        title={sidebarVisible ? "Hide notes list" : "Show notes list"}
+        title={sidebarVisible ? "Hide sidebar" : "Show sidebar"}
         onclick={toggleSidebar}
       >
         <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
@@ -375,6 +658,24 @@
           <line x1="6.5" y1="2.5" x2="6.5" y2="15.5" stroke="currentColor" stroke-width="1.4" />
         </svg>
       </button>
+      {#if activeTab === "planner"}
+        <Planner
+          {events}
+          {notes}
+          tagColors={appState.tagColors || {}}
+          {sidebarVisible}
+          onSwitchTab={switchTab}
+          onSaveEvent={handleSaveEvent}
+          onDeleteEvent={handleDeleteEvent}
+          onToggleTask={handleToggleTask}
+          onMoveTask={handleMoveTask}
+          onOpenNote={handleOpenNote}
+          onCreateNoteForEvent={handleCreateNoteForEvent}
+          onSetTagColor={handleSetTagColor}
+          onToggleTimer={() => (timerOpen = !timerOpen)}
+          focusRequest={plannerFocus}
+        />
+      {:else}
       {#if sidebarVisible}
         <NoteList
           {notes}
@@ -387,6 +688,8 @@
           onDeleteTemplate={handleDeleteTemplate}
           onTogglePin={handleTogglePin}
           onReorderPinned={handleReorderPinned}
+          tagColors={appState.tagColors || {}}
+          onSwitchTab={switchTab}
         />
       {:else}
         <div class="sidebar-placeholder"></div>
@@ -395,6 +698,7 @@
         {#if selectedNote}
           {#key selectedNote.id}
             <NoteEditor
+              bind:this={editorRef}
               note={selectedNote}
               onChange={handleChange}
               onSaveTemplate={handleSaveTemplate}
@@ -414,12 +718,16 @@
               onCreateCustomPet={handleCreateCustomPet}
               onUpdateCustomPet={handleUpdateCustomPet}
               onDeleteCustomPet={handleDeleteCustomPet}
+              tagColors={appState.tagColors || {}}
+              onSetTagColor={handleSetTagColor}
+              onToggleTimer={() => (timerOpen = !timerOpen)}
             />
           {/key}
         {:else}
           <div class="placeholder">Select a note, or create a new one.</div>
         {/if}
       </div>
+      {/if}
     </div>
     <PetWindow
       ownedPets={ownedPetEntries}
@@ -428,6 +736,26 @@
       onSetActivePet={handleSetActivePet}
       onToggleWindow={handleTogglePetsWindow}
       onEarnCredits={handleEarnCredits}
+      petNeeds={appState.petNeeds || {}}
+      onPetCare={handlePetCare}
+      announcement={petAnnouncement}
+    />
+    <TimerWidget
+      open={timerOpen}
+      onSetOpen={(v) => (timerOpen = v)}
+      onEarnCredits={handleEarnCredits}
+      onDone={handleTimerDone}
+    />
+    <StickerBook />
+    <StickerGhost />
+    <ReminderToasts
+      alerts={reminderAlerts}
+      colorFor={colorForAlert}
+      offsetTop={pendingUpdate ? 62 : 14}
+      onSnooze={handleSnoozeAlert}
+      onDismiss={handleDismissAlert}
+      onOpen={handleOpenAlert}
+      onDismissAll={() => (reminderAlerts = [])}
     />
     {#if pendingUpdate}
       <div class="update-banner">

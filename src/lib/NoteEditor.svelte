@@ -4,6 +4,25 @@
   import { check as checkForUpdate } from "@tauri-apps/plugin-updater";
   import { save as saveDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
   import { invoke } from "@tauri-apps/api/core";
+  import { saveImage, getImage } from "./db.js";
+  import {
+    getReminderPrefs,
+    setReminderPref,
+    DEFAULT_CHOICES,
+  } from "./reminders.js";
+  import { playTone } from "./sound.js";
+  import StickerLayer from "./StickerLayer.svelte";
+  import { registerSurface } from "./stickerDnd.js";
+  import {
+    placements as stickerPlacements,
+    stickerBook,
+    bookOpen as stickerBookOpen,
+    stickDown,
+    changePlacement,
+    removePlacement,
+    freshPlacementId,
+  } from "./stickerStore.js";
+  import { sendOsNotification, ensureNotifyPermission, applyCloseToTray } from "./notify.js";
   import findIcon from "../assets/icons/find.png";
   import checklistIcon from "../assets/icons/checklist.png";
   import {
@@ -13,6 +32,17 @@
     ITEM_COMPLETE_CREDITS,
     CUSTOM_PET_COST,
   } from "./gamification.js";
+  import {
+    tagColor,
+    parseDueShorthand,
+    parseDueLine,
+    formatDueLine,
+    formatDueLabel,
+    isOverdue,
+    dateKey,
+    addDays,
+    startOfDay,
+  } from "./planner.js";
 
   let {
     note,
@@ -34,7 +64,68 @@
     onCreateCustomPet,
     onUpdateCustomPet,
     onDeleteCustomPet,
+    tagColors = {},
+    onSetTagColor,
+    onToggleTimer,
   } = $props();
+
+  // ---- Stickers stuck on this note --------------------------------------------
+  let scrollAreaEl = $state(null);
+  const noteStickers = $derived(
+    $stickerPlacements
+      .filter((p) => p.kind === "note" && p.scope === String(note?.id))
+      .map((p) => {
+        const st = $stickerBook.find((b) => b.id === p.sticker_id);
+        return st
+          ? {
+              id: p.id,
+              stickerId: st.id,
+              data: st.data,
+              w: st.w,
+              h: st.h,
+              size: p.size,
+              rot: p.rot,
+              left: (Math.abs(p.x) <= 1.1 ? p.x * 700 : p.x) + "px",
+              top: p.y + "px",
+            }
+          : null;
+      })
+      .filter(Boolean)
+  );
+
+  $effect(() => {
+    if (!scrollAreaEl) return;
+    return registerSurface({
+      getEl: () => scrollAreaEl,
+      drop: ({ stickerId, clientX, clientY, size, rot, placedId }) => {
+        if (!scrollAreaEl || note?.id == null) return false;
+        const r = scrollAreaEl.getBoundingClientRect();
+        // The editor is zoomed by the UI scale: screen pixels are bigger than
+        // the CSS pixels the sticker is positioned in, so convert.
+        const zoom = r.width / (scrollAreaEl.offsetWidth || r.width) || 1;
+        // Notes keep stickers in plain pixels from the left edge, so they stay
+        // put when the window is resized. (Older stickers saved a fraction of
+        // the width; those are shown at ~700px wide.) Never store a value that
+        // would be read back as an old fraction.
+        let x = Math.max(-40, (clientX - r.left) / zoom);
+        if (Math.abs(x) <= 1.1) x = x < 0 ? -1.2 : 1.2;
+        const y = Math.max(0, (clientY - r.top) / zoom + scrollAreaEl.scrollTop);
+        return stickDown(
+          { stickerId, placedId, rot },
+          { kind: "note", scope: String(note.id), x, y }
+        );
+      },
+    });
+  });
+
+  function resizeSticker(id, factor) {
+    const p = $stickerPlacements.find((q) => q.id === id);
+    if (p) changePlacement(id, { size: Math.max(24, Math.min(360, Math.round(p.size * factor))) });
+  }
+  function rotateSticker(id, delta) {
+    const p = $stickerPlacements.find((q) => q.id === id);
+    if (p) changePlacement(id, { rot: Math.round((p.rot + delta) % 360) });
+  }
 
   // ---- Settings: color palette + UI scale ----------------------------------
   //
@@ -257,6 +348,25 @@
     }
   }
 
+  // ---- Reminder settings (device-level, saved as you change them) ---------
+  let remPrefs = $state(getReminderPrefs());
+  let remTestStatus = $state("");
+
+  function setRem(key, value) {
+    remPrefs = setReminderPref(key, value);
+    if (key === "tray") applyCloseToTray(value);
+    if (key === "os" && value) ensureNotifyPermission();
+  }
+
+  async function testReminder() {
+    remTestStatus = "";
+    playTone("reminder", { force: true });
+    const ok = await sendOsNotification("OverNote reminder", "This is what a reminder looks like 🔔");
+    remTestStatus = ok
+      ? "Sent! If you didn't see a Windows notification, check Focus Assist / Do Not Disturb."
+      : "Couldn't send a Windows notification (permission may be blocked) — in-app cards still work.";
+  }
+
   function closeSettings() {
     settingsOpen = false;
   }
@@ -472,6 +582,8 @@
         pet: (pet.sayings?.pet ?? []).join("\n"),
         fed: (pet.sayings?.fed ?? []).join("\n"),
         played: (pet.sayings?.played ?? []).join("\n"),
+        hungry: (pet.sayings?.hungry ?? []).join("\n"),
+        bored: (pet.sayings?.bored ?? []).join("\n"),
       },
     };
   }
@@ -534,6 +646,8 @@
         pet: parseSayingLines(editPetDraft.sayings.pet),
         fed: parseSayingLines(editPetDraft.sayings.fed),
         played: parseSayingLines(editPetDraft.sayings.played),
+        hungry: parseSayingLines(editPetDraft.sayings.hungry),
+        bored: parseSayingLines(editPetDraft.sayings.bored),
       },
     });
     managingPetId = null;
@@ -895,7 +1009,7 @@
         block.querySelectorAll(".check-item").forEach((row) => {
           matchEls.push(...markChecklistItem(row, q));
         });
-      } else {
+      } else if (block.classList.contains("text-block") || block.classList.contains("bullet-list-block")) {
         matchEls.push(...markTextBlock(block, q));
       }
     }
@@ -1018,16 +1132,500 @@
     ta.style.height = ta.scrollHeight + "px";
   }
 
+  // ---- Highlights ----------------------------------------------------------
+  //
+  // Highlighted text in a text block is a <span class="text-hl" data-c="y">.
+  // In the saved body it's written as "=={y}highlighted words==" (y/g/p/b/a
+  // = yellow/green/pink/blue/accent). Plain "==" someone types without the
+  // {letter} is left alone.
+  const HL_COLORS = [
+    { id: "y", label: "Yellow", swatch: "#ffd84d" },
+    { id: "g", label: "Green", swatch: "#5fe3a1" },
+    { id: "p", label: "Pink", swatch: "#ff8fc7" },
+    { id: "b", label: "Blue", swatch: "#7cc4ff" },
+    { id: "a", label: "Theme color", swatch: "var(--accent)" },
+  ];
+  const HL_RE = /==\{([a-z])\}([\s\S]*?)==/g;
+
+  function makeHighlightSpan(color) {
+    const span = document.createElement("span");
+    span.className = "text-hl";
+    span.dataset.c = color;
+    return span;
+  }
+
   function makeTextBlock(text) {
     const div = document.createElement("div");
     div.className = "block text-block";
     div.contentEditable = "true";
-    if (text) {
-      div.textContent = text;
-    } else {
+    if (!text) {
       div.innerHTML = "<br>";
+      return div;
     }
+    if (!text.includes("=={")) {
+      div.textContent = text;
+      return div;
+    }
+    let last = 0;
+    for (const m of text.matchAll(HL_RE)) {
+      if (m.index > last) div.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const span = makeHighlightSpan(m[1]);
+      span.textContent = m[2];
+      div.appendChild(span);
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) div.appendChild(document.createTextNode(text.slice(last)));
     return div;
+  }
+
+  // Reads a text block back to plain text, writing highlights as
+  // "=={c}...==". Mirrors how innerText turns contenteditable's <div>/<br>
+  // line structure into newlines; only used for blocks that actually have a
+  // highlight in them (everything else still uses innerText as before).
+  function serializeInline(node) {
+    let out = "";
+    for (const child of node.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        out += child.nodeValue;
+      } else if (child.nodeName === "BR") {
+        out += "\n";
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        if (child.classList.contains("hl-mark")) {
+          out += serializeInline(child);
+          continue;
+        }
+        const isBlock = child.nodeName === "DIV" || child.nodeName === "P";
+        let inner = serializeInline(child);
+        if (child.classList.contains("text-hl") && inner) {
+          inner = `=={${child.dataset.c || "y"}}${inner}==`;
+        }
+        if (isBlock && out !== "" && !out.endsWith("\n")) out += "\n";
+        out += inner;
+      }
+    }
+    return out;
+  }
+
+  function serializeTextBlock(block) {
+    if (!block.querySelector(".text-hl")) return block.innerText.replace(/\n$/, "");
+    return serializeInline(block).replace(/\n$/, "");
+  }
+
+  let hlMenuOpen = $state(false);
+
+  // Splits the highlight (if any) that contains a range edge, so the edge sits
+  // *between* nodes instead of inside a highlight. Returns the position as
+  // {parent, index}, or null if the edge wasn't inside a highlight.
+  function splitHighlightAt(container, offset) {
+    const el = container.nodeType === Node.TEXT_NODE ? container.parentElement : container;
+    const span = el?.closest?.(".text-hl");
+    if (!span) return null;
+    const r = document.createRange();
+    r.setStart(container, offset);
+    r.setEnd(span, span.childNodes.length);
+    const tail = r.extractContents();
+    const parent = span.parentNode;
+    const idx = Array.prototype.indexOf.call(parent.childNodes, span);
+    if (tail.textContent) {
+      const rest = makeHighlightSpan(span.dataset.c || "y");
+      rest.appendChild(tail);
+      parent.insertBefore(rest, span.nextSibling);
+    }
+    if (!span.textContent) {
+      span.remove();
+      return { parent, index: idx };
+    }
+    return { parent, index: idx + 1 };
+  }
+
+  // Moves both edges of `range` out of any highlight they're in. Empty text
+  // nodes are left as markers (returned) so the range can find its place
+  // again; the caller removes them when done.
+  function isolateRangeFromHighlights(range) {
+    const markers = [];
+    const place = (pos) => {
+      const m = document.createTextNode("");
+      pos.parent.insertBefore(m, pos.parent.childNodes[pos.index] || null);
+      markers.push(m);
+      return m;
+    };
+    let endMarker = null;
+    let startMarker = null;
+    const endPos = splitHighlightAt(range.endContainer, range.endOffset);
+    if (endPos) endMarker = place(endPos);
+    const startPos = splitHighlightAt(range.startContainer, range.startOffset);
+    if (startPos) startMarker = place(startPos);
+    if (startMarker) range.setStartAfter(startMarker);
+    if (endMarker) range.setEndBefore(endMarker);
+    return markers;
+  }
+
+  // Highlights the selected text in a text block (or, with color null,
+  // removes highlighting from the selection / the highlight under the
+  // caret). The toolbar buttons use onmousedown + preventDefault so the
+  // selection survives the click.
+  function applyHighlight(color) {
+    hlMenuOpen = false;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || !bodyEl) return;
+    const range = sel.getRangeAt(0);
+    const startEl =
+      range.startContainer.nodeType === Node.TEXT_NODE
+        ? range.startContainer.parentElement
+        : range.startContainer;
+    const block = startEl?.closest?.(".text-block");
+    if (!block || !bodyEl.contains(block) || !block.contains(range.endContainer)) return;
+
+    if (range.collapsed) {
+      // Caret inside a highlight: remove it (or recolor it).
+      const span = startEl.closest(".text-hl");
+      if (!span) return;
+      if (color) {
+        span.dataset.c = color;
+      } else {
+        const parent = span.parentNode;
+        while (span.firstChild) parent.insertBefore(span.firstChild, span);
+        span.remove();
+        parent.normalize();
+      }
+      finishBodyChange();
+      return;
+    }
+
+    // Picking the color the selection is already fully highlighted in
+    // toggles it off.
+    const within = startEl.closest(".text-hl");
+    if (color && within && within.dataset.c === color && within.contains(range.endContainer)) {
+      color = null;
+    }
+
+    // If the selection starts or ends *inside* a highlight, split that
+    // highlight at the edge first — otherwise the (un)highlighted text would
+    // just be put back inside the old highlight and nothing would change.
+    const markers = isolateRangeFromHighlights(range);
+
+    const frag = range.extractContents();
+    // Any highlight inside the selection is replaced, not nested.
+    frag.querySelectorAll(".text-hl").forEach((inner) => {
+      const parent = inner.parentNode;
+      while (inner.firstChild) parent.insertBefore(inner.firstChild, inner);
+      inner.remove();
+    });
+    let toInsert = frag;
+    if (color) {
+      const span = makeHighlightSpan(color);
+      span.appendChild(frag);
+      toInsert = span;
+    }
+    const firstNode = toInsert.nodeType === Node.DOCUMENT_FRAGMENT_NODE ? toInsert.firstChild : toInsert;
+    const lastNode = toInsert.nodeType === Node.DOCUMENT_FRAGMENT_NODE ? toInsert.lastChild : toInsert;
+    range.insertNode(toInsert);
+    markers.forEach((m) => m.remove());
+    // A selection that started/ended inside an existing highlight leaves an
+    // empty shell of it behind — tidy those up.
+    block.querySelectorAll(".text-hl").forEach((sp) => {
+      if (!sp.textContent) sp.remove();
+    });
+    // Reselect what was just (un)highlighted so a second click recolors it.
+    if (firstNode && lastNode && block.contains(firstNode) && block.contains(lastNode)) {
+      const r = document.createRange();
+      r.setStartBefore(firstNode);
+      r.setEndAfter(lastNode);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    }
+    finishBodyChange();
+  }
+
+  // ---- Indenting (checklist rows and bullet rows) --------------------------
+  const MAX_CHECK_LEVEL = 3;
+
+  function applyCheckLevel(row, level) {
+    const clamped = Math.max(0, Math.min(level, MAX_CHECK_LEVEL));
+    if (clamped) row.dataset.level = clamped;
+    else delete row.dataset.level;
+    row.style.marginLeft = clamped ? `${clamped * 24}px` : "";
+    return clamped;
+  }
+
+  function checkLevel(row) {
+    return parseInt(row?.dataset.level || "0", 10);
+  }
+
+  // A row can only go one level deeper than the row above it — that's what
+  // makes it a sub-item of that row.
+  function indentCheckItem(row, delta) {
+    const level = checkLevel(row);
+    if (delta < 0) {
+      applyCheckLevel(row, level - 1);
+    } else {
+      const prev = row.previousElementSibling;
+      const prevLevel = prev?.classList.contains("check-item") ? checkLevel(prev) : -1;
+      applyCheckLevel(row, Math.min(level + 1, prevLevel + 1));
+    }
+    finishBodyChange();
+  }
+
+  function indentBulletItem(row, delta) {
+    const level = parseInt(row.dataset.level || "0", 10);
+    if (delta < 0) {
+      applyBulletLevel(row, level - 1);
+    } else {
+      const prev = row.previousElementSibling;
+      const prevLevel = prev ? parseInt(prev.dataset.level || "0", 10) : 0;
+      applyBulletLevel(row, Math.min(level + 1, prevLevel + 1));
+    }
+    finishBodyChange();
+  }
+
+  // Toolbar indent/outdent: works on whichever checklist or bullet row last
+  // had focus.
+  function indentActive(delta) {
+    if (activeItem && bodyEl?.contains(activeItem)) {
+      indentCheckItem(activeItem, delta);
+      activeItem.querySelector(".line-text")?.focus();
+    } else if (activeBulletItem && bodyEl?.contains(activeBulletItem)) {
+      indentBulletItem(activeBulletItem, delta);
+      activeBulletItem.querySelector(".line-text")?.focus();
+    }
+  }
+
+  // ---- Images ---------------------------------------------------------------
+  //
+  // An image is its own block in the body, saved as "-!IMG <id> <width>"
+  // (width in px, or "full"). The picture itself is stored once in the
+  // images table and loaded by id.
+  const IMAGE_PRESETS = [
+    { label: "S", width: 220 },
+    { label: "M", width: 400 },
+    { label: "L", width: 620 },
+    { label: "Fit", width: "full" },
+  ];
+  const imageCache = new Map(); // id -> data URL, for this editor instance
+  let imageError = $state(null);
+
+  function setImageWidth(block, width) {
+    block.dataset.width = String(width);
+    const frame = block.querySelector(".image-frame");
+    if (frame) frame.style.width = width === "full" ? "100%" : `${width}px`;
+  }
+
+  function makeImageBlock(id, width = 400) {
+    const block = document.createElement("div");
+    block.className = "block image-block";
+    block.contentEditable = "false";
+    block.dataset.imgId = String(id);
+
+    const handle = makeDragHandle("group-handle image-handle");
+    const frame = document.createElement("div");
+    frame.className = "image-frame";
+    const img = document.createElement("img");
+    img.className = "note-image";
+    img.alt = "";
+    img.draggable = false;
+    frame.appendChild(img);
+
+    const tools = document.createElement("div");
+    tools.className = "image-tools";
+    for (const p of IMAGE_PRESETS) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "image-tool";
+      b.dataset.imgWidth = String(p.width);
+      b.textContent = p.label;
+      b.title = p.width === "full" ? "Fit to the page width" : `${p.width}px wide`;
+      tools.appendChild(b);
+    }
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "image-tool image-delete";
+    del.title = "Remove image";
+    del.textContent = "×";
+    tools.appendChild(del);
+    frame.appendChild(tools);
+
+    const resize = document.createElement("div");
+    resize.className = "image-resize";
+    resize.title = "Drag to resize";
+    frame.appendChild(resize);
+
+    block.appendChild(handle);
+    block.appendChild(frame);
+    setImageWidth(block, width === "full" ? "full" : parseInt(width, 10) || 400);
+
+    const cached = imageCache.get(String(id));
+    if (cached) {
+      img.src = cached;
+    } else {
+      getImage(id)
+        .then((data) => {
+          if (data) {
+            imageCache.set(String(id), data);
+            img.src = data;
+          } else {
+            frame.classList.add("missing");
+          }
+        })
+        .catch(() => frame.classList.add("missing"));
+    }
+    return block;
+  }
+
+  // Shrinks big pictures before storing them (photos can be many MB); GIFs
+  // are kept as-is so animated ones still move.
+  function prepareImageDataUrl(dataUrl) {
+    if (dataUrl.startsWith("data:image/gif")) return Promise.resolve(dataUrl);
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const max = 1600;
+        let { width, height } = img;
+        if (width > max || height > max) {
+          const k = max / Math.max(width, height);
+          width = Math.round(width * k);
+          height = Math.round(height * k);
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        canvas.getContext("2d").drawImage(img, 0, 0, width, height);
+        const isPng = dataUrl.startsWith("data:image/png");
+        resolve(isPng ? canvas.toDataURL("image/png") : canvas.toDataURL("image/webp", 0.9));
+      };
+      img.onerror = () => reject(new Error("image failed to load"));
+      img.src = dataUrl;
+    });
+  }
+
+  function fileToDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // Puts a new block where the caret is: splits the text block at the caret
+  // (like the checklist button does), else goes after `afterBlock`.
+  function insertBlockAt(newBlock, afterBlock) {
+    const splitBlock =
+      afterBlock &&
+      afterBlock.classList?.contains("text-block") &&
+      savedTextRange &&
+      afterBlock.contains(savedTextRange.startContainer)
+        ? afterBlock
+        : null;
+    if (splitBlock) {
+      const range = savedTextRange.cloneRange();
+      range.setEnd(splitBlock, splitBlock.childNodes.length);
+      const afterFragment = range.extractContents();
+      splitBlock.after(newBlock);
+      const trailing = document.createElement("div");
+      trailing.className = "block text-block";
+      trailing.contentEditable = "true";
+      trailing.appendChild(afterFragment);
+      if (!trailing.textContent.trim()) trailing.innerHTML = "<br>";
+      newBlock.after(trailing);
+      if (!splitBlock.textContent.trim()) splitBlock.innerHTML = "<br>";
+      savedTextRange = null;
+    } else if (afterBlock && bodyEl.contains(afterBlock)) {
+      afterBlock.after(newBlock);
+    } else {
+      bodyEl.appendChild(newBlock);
+    }
+  }
+
+  async function insertImagesFromDataUrls(dataUrls, afterBlock = activeBlock) {
+    imageError = null;
+    let anchor = afterBlock && bodyEl.contains(afterBlock) ? afterBlock : bodyEl.lastElementChild;
+    let first = true;
+    for (const raw of dataUrls) {
+      try {
+        const dataUrl = await prepareImageDataUrl(raw);
+        const id = await saveImage(dataUrl);
+        imageCache.set(String(id), dataUrl);
+        const block = makeImageBlock(id, 400);
+        if (first) insertBlockAt(block, anchor);
+        else anchor.after(block);
+        first = false;
+        anchor = block;
+      } catch {
+        imageError = "Couldn't add that image.";
+        setTimeout(() => (imageError = null), 3000);
+      }
+    }
+    if (anchor?.classList?.contains("image-block")) {
+      focusTextBlock(ensureTextBlockAfter(anchor), false);
+    }
+    finishBodyChange();
+  }
+
+  async function pickNoteImages() {
+    const afterBlock = activeBlock;
+    try {
+      const paths = await openDialog({
+        multiple: true,
+        filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg", "gif", "webp"] }],
+      });
+      if (!paths || paths.length === 0) return;
+      const list = Array.isArray(paths) ? paths : [paths];
+      const urls = [];
+      for (const path of list) urls.push(await invoke("read_image_as_data_url", { path }));
+      await insertImagesFromDataUrls(urls, afterBlock);
+    } catch {
+      imageError = "Couldn't add that image.";
+      setTimeout(() => (imageError = null), 3000);
+    }
+  }
+
+  function imageFilesFrom(dataTransfer) {
+    return Array.from(dataTransfer?.files || []).filter((f) => f.type.startsWith("image/"));
+  }
+
+  // Image tool buttons (S/M/L/Fit, remove) inside an image block.
+  function handleImageToolClick(event) {
+    const btn = event.target.closest(".image-tool");
+    if (!btn) return false;
+    const block = btn.closest(".image-block");
+    if (!block) return false;
+    if (btn.classList.contains("image-delete")) {
+      const next = ensureTextBlockAfter(block);
+      block.remove();
+      focusTextBlock(next, false);
+    } else {
+      const w = btn.dataset.imgWidth;
+      setImageWidth(block, w === "full" ? "full" : parseInt(w, 10));
+    }
+    finishBodyChange();
+    return true;
+  }
+
+  // Dragging an image's corner handle resizes it (keeping its shape).
+  function handleImageResizeDown(event) {
+    const handle = event.target.closest?.(".image-resize");
+    if (!handle || event.button !== 0) return;
+    event.preventDefault();
+    const block = handle.closest(".image-block");
+    const frame = block.querySelector(".image-frame");
+    const startX = event.clientX;
+    const startW = frame.getBoundingClientRect().width;
+    const maxW = bodyEl.getBoundingClientRect().width - 40;
+    // The editor may be zoomed by UI scale; convert screen px to CSS px.
+    const zoom = startW / (frame.offsetWidth || startW) || 1;
+    block.classList.add("resizing");
+    const move = (e) => {
+      const w = Math.round(Math.max(80, Math.min(maxW, startW + (e.clientX - startX))) / zoom);
+      setImageWidth(block, w);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      block.classList.remove("resizing");
+      finishBodyChange();
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
   }
 
   // A small grip handle used to start a drag (item-level or group-level).
@@ -1047,7 +1645,23 @@
     return handle;
   }
 
-  function makeCheckItem(text, checked = false, itemId = null) {
+  // The little date chip at the end of a checklist row. Empty rows show a
+  // faint calendar icon on hover; a row with a due date shows "Fri 3pm"
+  // (red once it's overdue and still unchecked). Clicking it opens the due
+  // date picker; typing "@fri 3pm" at the end of the item does the same.
+  function setRowDue(row, due) {
+    if (due) row.dataset.due = due;
+    else delete row.dataset.due;
+    const chip = row.querySelector(".due-chip");
+    if (!chip) return;
+    const checked = row.querySelector(".line-checkbox")?.checked;
+    chip.classList.toggle("empty", !due);
+    chip.classList.toggle("overdue", !!due && !checked && isOverdue(due));
+    chip.title = due ? "Change due date (shows in the Planner)" : "Add a due date (or type @fri 3pm)";
+    chip.textContent = due ? `📅 ${formatDueLabel(due)}` : "📅";
+  }
+
+  function makeCheckItem(text, checked = false, itemId = null, due = null, level = 0) {
     const row = document.createElement("div");
     row.className = "check-item";
     if (checked) row.classList.add("checked");
@@ -1078,9 +1692,17 @@
     wrap.appendChild(layer);
     wrap.appendChild(ta);
 
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "due-chip";
+    chip.tabIndex = -1;
+
     row.appendChild(handle);
     row.appendChild(cb);
     row.appendChild(wrap);
+    row.appendChild(chip);
+    setRowDue(row, due);
+    applyCheckLevel(row, level);
     return row;
   }
 
@@ -1106,7 +1728,9 @@
       const text = typeof it === "string" ? it : it.text;
       const checked = typeof it === "string" ? false : it.checked;
       const id = typeof it === "string" ? null : it.id;
-      block.appendChild(makeCheckItem(text, checked, id));
+      const due = typeof it === "string" ? null : it.due || null;
+      const level = typeof it === "string" ? 0 : it.level || 0;
+      block.appendChild(makeCheckItem(text, checked, id, due, level));
     }
     return block;
   }
@@ -1172,6 +1796,7 @@
     let bulletItems = [];
     let pendingTitle = "";
     let pendingIds = [];
+    let pendingDue = {};
 
     const flushText = () => {
       if (textLines.length === 0) return;
@@ -1185,11 +1810,15 @@
       // this feature existed (or with a mismatched count) just gets fresh
       // ids — those items simply haven't earned credit yet, same as new
       // ones.
-      const withIds = checkItems.map((it, i) => ({ ...it, id: pendingIds[i] || null }));
+      const withIds = checkItems.map((it, i) => {
+        const id = pendingIds[i] || null;
+        return { ...it, id, due: id ? pendingDue[id] || null : null };
+      });
       node.appendChild(makeChecklistBlock(withIds, pendingTitle));
       checkItems = [];
       pendingTitle = "";
       pendingIds = [];
+      pendingDue = {};
     };
     const flushBulletList = () => {
       if (bulletItems.length === 0) return;
@@ -1200,7 +1829,12 @@
     for (const raw of rawLines) {
       const titleMatch = /^-# (.*)$/.exec(raw);
       const idsMatch = /^-@ID (.*)$/.exec(raw);
-      const match = /^- \[( |x)\] (.*)$/.exec(raw);
+      // Due dates for this group's items, keyed by item id (written right
+      // after the -@ID line — see serializeBody).
+      const dueMatch = /^-@DUE (.*)$/.exec(raw);
+      // Checklist items may be tab-indented under the item above them.
+      const match = /^(\t*)- \[( |x)\] (.*)$/.exec(raw);
+      const imgMatch = /^-!IMG (\d+)(?: (\S+))?$/.exec(raw);
       // Bullets are saved as "\t"-indented "- text" lines — tested after
       // the checklist regex above so a "- [ ] "/"- [x] " line is always
       // claimed by the checklist first, never misread as a plain bullet.
@@ -1218,10 +1852,21 @@
         // title that may have just been set for this same group.
         if (checkItems.length > 0) flushChecklist();
         pendingIds = idsMatch[1].split(",").filter(Boolean);
+      } else if (dueMatch) {
+        pendingDue = parseDueLine(dueMatch[1]);
+      } else if (imgMatch) {
+        flushText();
+        flushChecklist();
+        flushBulletList();
+        node.appendChild(makeImageBlock(imgMatch[1], imgMatch[2] || 400));
       } else if (match) {
         flushText();
         flushBulletList();
-        checkItems.push({ text: match[2], checked: match[1] === "x" });
+        checkItems.push({
+          text: match[3],
+          checked: match[2] === "x",
+          level: Math.min(match[1].length, MAX_CHECK_LEVEL),
+        });
       } else if (bulletMatch) {
         flushText();
         flushChecklist();
@@ -1237,6 +1882,10 @@
     flushBulletList();
 
     if (node.children.length === 0) {
+      node.appendChild(makeTextBlock(""));
+    }
+    // Always leave somewhere to type after a trailing image.
+    if (node.lastElementChild?.classList.contains("image-block")) {
       node.appendChild(makeTextBlock(""));
     }
 
@@ -1287,11 +1936,17 @@
             row.dataset.itemId = ids[i];
           });
           out.push(`-@ID ${ids.join(",")}`);
+          const dueMap = {};
+          rows.forEach((row) => {
+            if (row.dataset.due) dueMap[row.dataset.itemId] = row.dataset.due;
+          });
+          const dueText = formatDueLine(dueMap);
+          if (dueText) out.push(`-@DUE ${dueText}`);
         }
         rows.forEach((row) => {
           const cb = row.querySelector(".line-checkbox");
           const ta = row.querySelector(".line-text");
-          out.push(`- [${cb.checked ? "x" : " "}] ${ta.value}`);
+          out.push(`${"\t".repeat(checkLevel(row))}- [${cb.checked ? "x" : " "}] ${ta.value}`);
         });
       } else if (block.classList.contains("bullet-list-block")) {
         const rows = Array.from(block.querySelectorAll(".bullet-item"));
@@ -1300,8 +1955,10 @@
           const ta = row.querySelector(".line-text");
           out.push("\t".repeat(level) + "- " + ta.value);
         });
+      } else if (block.classList.contains("image-block")) {
+        out.push(`-!IMG ${block.dataset.imgId} ${block.dataset.width || 400}`);
       } else {
-        out.push(block.innerText.replace(/\n$/, ""));
+        out.push(serializeTextBlock(block));
       }
     }
     return out.join("\n");
@@ -1315,6 +1972,8 @@
         if (block.querySelector(".checklist-title")?.value.trim()) return false;
       } else if (block.classList.contains("bullet-list-block")) {
         if (block.querySelectorAll(".bullet-item").length > 0) return false;
+      } else if (block.classList.contains("image-block")) {
+        return false;
       } else if (block.textContent.trim() !== "") {
         return false;
       }
@@ -1322,17 +1981,34 @@
     return true;
   }
 
+  function saveNow() {
+    // Never save once the body is gone (this editor was torn down) — an
+    // empty serializeBody() there would wipe the note.
+    if (!bodyEl) return;
+    onChange(
+      note.id,
+      title,
+      serializeBody(),
+      tags.join(","),
+      Array.from(earnedItemIds).join(",")
+    );
+  }
+
   function scheduleSave() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
-      onChange(
-        note.id,
-        title,
-        serializeBody(),
-        tags.join(","),
-        Array.from(earnedItemIds).join(",")
-      );
+      saveTimer = null;
+      saveNow();
     }, 400);
+  }
+
+  // Called by App right before switching notes or tabs, so the last few
+  // keystrokes (still waiting on the 400ms debounce) are saved first.
+  export function flushSave() {
+    if (!saveTimer) return;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    saveNow();
   }
 
   function finishBodyChange() {
@@ -1372,6 +2048,11 @@
   // next to it, since each block type otherwise needs its own way in.
   function focusBlockStart(block) {
     if (!block) return;
+    if (block.classList.contains("image-block")) {
+      // Arrowing down onto an image skips past it.
+      focusBlockStart(ensureTextBlockAfter(block));
+      return;
+    }
     if (block.classList.contains("checklist-block")) {
       focusChecklistItem(block.querySelector(".check-item"), 0);
     } else if (block.classList.contains("bullet-list-block")) {
@@ -1383,6 +2064,11 @@
 
   function focusBlockEnd(block) {
     if (!block) return;
+    if (block.classList.contains("image-block")) {
+      // Arrowing up onto an image skips past it (if there's anything above).
+      if (block.previousElementSibling) focusBlockEnd(block.previousElementSibling);
+      return;
+    }
     if (block.classList.contains("checklist-block")) {
       const items = block.querySelectorAll(".check-item");
       const last = items[items.length - 1];
@@ -1411,6 +2097,8 @@
         text: row.querySelector(".line-text").value,
         checked: row.querySelector(".line-checkbox").checked,
         id: row.dataset.itemId,
+        due: row.dataset.due || null,
+        level: checkLevel(row),
       })),
       index: Array.from(bodyEl.children).indexOf(block),
     };
@@ -1490,6 +2178,19 @@
       activeItem = null;
       activeBulletItem = null;
       activeBlock = target;
+    }
+  }
+
+  // Clicking an image (not its buttons) makes it the place new things are
+  // inserted after.
+  function handleBodyPointerDown(event) {
+    handleImageResizeDown(event);
+    const imgBlock = event.target.closest?.(".image-block");
+    if (imgBlock) {
+      activeItem = null;
+      activeBulletItem = null;
+      activeBlock = imgBlock;
+      savedTextRange = null;
     }
   }
 
@@ -1609,6 +2310,13 @@
   function handleItemKeydown(event, row) {
     const ta = row.querySelector(".line-text");
 
+    // Tab / Shift+Tab: indent a row under the one above it, or back out.
+    if (event.key === "Tab") {
+      event.preventDefault();
+      indentCheckItem(row, event.shiftKey ? -1 : 1);
+      return;
+    }
+
     // Same row-at-a-time Up/Down as bullets (see handleBulletItemKeydown)
     // so a checklist hands off to whatever block sits above/below it too.
     if (event.key === "ArrowUp") {
@@ -1649,7 +2357,7 @@
         const after = ta.value.slice(pos);
         ta.value = before;
         resizeTextarea(ta);
-        const newItem = makeCheckItem(after);
+        const newItem = makeCheckItem(after, false, null, null, checkLevel(row));
         row.after(newItem);
         focusChecklistItem(newItem, 0);
       }
@@ -1843,6 +2551,17 @@
         event.preventDefault();
         event.target.blur();
       }
+    } else if (
+      event.target.classList?.contains("text-block") &&
+      (event.ctrlKey || event.metaKey) &&
+      event.shiftKey &&
+      event.key.toLowerCase() === "h"
+    ) {
+      // Ctrl+Shift+H: highlight the selection yellow, or remove the
+      // highlight under the caret.
+      event.preventDefault();
+      const sel = window.getSelection();
+      applyHighlight(sel && !sel.isCollapsed ? "y" : null);
     } else if (event.target.classList?.contains("text-block")) {
       // The browser splits/merges paragraphs on Enter/Backspace natively,
       // and moves the caret line-by-line within the block on Up/Down —
@@ -1871,6 +2590,7 @@
     if (target.classList?.contains("line-checkbox")) {
       const row = target.closest(".check-item");
       row?.classList.toggle("checked", target.checked);
+      if (row) setRowDue(row, row.dataset.due || null);
 
       if (target.checked && row) {
         const id = row.dataset.itemId;
@@ -1909,6 +2629,15 @@
   // plain text on paste, natively.
   function handleBodyPaste(event) {
     const target = event.target;
+    const imageFiles = imageFilesFrom(event.clipboardData);
+    if (imageFiles.length > 0) {
+      event.preventDefault();
+      const afterBlock = target.closest?.(".block") || activeBlock;
+      Promise.all(imageFiles.map(fileToDataUrl)).then((urls) =>
+        insertImagesFromDataUrls(urls, afterBlock)
+      );
+      return;
+    }
     if (!target.classList?.contains("text-block")) return;
     event.preventDefault();
     const text = (event.clipboardData || window.clipboardData)?.getData("text/plain") ?? "";
@@ -1925,12 +2654,83 @@
     finishBodyChange();
   }
 
+  // ---- Due date picker (opened from a checklist row's date chip) ---------
+  let duePicker = $state(null); // { row, date, time, left, top } | null
+
+  function openDuePicker(row, chip) {
+    if (!row) return;
+    const rect = chip.getBoundingClientRect();
+    const due = row.dataset.due || "";
+    const width = 250;
+    const height = 190;
+    duePicker = {
+      row,
+      date: due ? due.slice(0, 10) : dateKey(new Date()),
+      time: due.includes("T") ? due.slice(11, 16) : "",
+      left: Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)),
+      top: rect.bottom + height + 8 > window.innerHeight ? rect.top - height - 6 : rect.bottom + 6,
+    };
+  }
+
+  function applyDue(due) {
+    if (!duePicker) return;
+    setRowDue(duePicker.row, due);
+    duePicker = null;
+    finishBodyChange();
+  }
+
+  function applyDuePickerValue() {
+    if (!duePicker?.date) return applyDue(null);
+    applyDue(duePicker.time ? `${duePicker.date}T${duePicker.time}` : duePicker.date);
+  }
+
+  function quickDue(daysAhead) {
+    const d = dateKey(addDays(startOfDay(new Date()), daysAhead));
+    applyDue(duePicker?.time ? `${d}T${duePicker.time}` : d);
+  }
+
+  function handleDuePickerKeydown(event) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      duePicker = null;
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      applyDuePickerValue();
+    }
+  }
+
+  // Leaving a checklist row turns a trailing "@fri 3pm" into a due date.
+  function handleBodyFocusOut(event) {
+    const ta = event.target;
+    if (!ta.classList?.contains("line-text")) return;
+    const row = ta.closest(".check-item");
+    if (!row) return;
+    const parsed = parseDueShorthand(ta.value);
+    if (!parsed) return;
+    ta.value = parsed.text;
+    resizeTextarea(ta);
+    setRowDue(row, parsed.due);
+    // A little flash on the chip so it's clear where the "@..." went.
+    const chip = row.querySelector(".due-chip");
+    chip?.classList.add("just-set");
+    chip?.addEventListener("animationend", () => chip.classList.remove("just-set"), { once: true });
+    finishBodyChange();
+  }
+
   // Clicking below the last block (in the empty space at the bottom of the
   // note) should let you keep typing, like a normal notepad.
   function handleBodyContainerClick(event) {
+    hlMenuOpen = false;
+    const chip = event.target.closest?.(".due-chip");
+    if (chip) {
+      openDuePicker(chip.closest(".check-item"), chip);
+      return;
+    }
+    if (handleImageToolClick(event)) return;
     if (event.target !== bodyEl) return;
-    const last = bodyEl.lastElementChild;
+    let last = bodyEl.lastElementChild;
     if (!last) return;
+    if (last.classList.contains("image-block")) last = ensureTextBlockAfter(last);
     if (last.classList.contains("checklist-block")) {
       const items = last.querySelectorAll(".check-item");
       const lastItem = items[items.length - 1];
@@ -1994,11 +2794,20 @@
   // Safari/WebKit (used on macOS and Linux builds) only allows a drop when
   // dragenter is also cancelled, not just dragover — Chromium-based webviews
   // (Windows) accept just dragover, but cancelling both is harmless there.
+  function isFileDrag(event) {
+    return !dragState && Array.from(event.dataTransfer?.types || []).includes("Files");
+  }
+
   function handleBodyDragEnter(event) {
-    if (dragState) event.preventDefault();
+    if (dragState || isFileDrag(event)) event.preventDefault();
   }
 
   function handleBodyDragOver(event) {
+    if (isFileDrag(event)) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      return;
+    }
     if (!dragState) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
@@ -2023,12 +2832,23 @@
   }
 
   function handleBodyDrop(event) {
-    if (!dragState) return;
+    if (!dragState) {
+      const files = imageFilesFrom(event.dataTransfer);
+      if (files.length === 0) return;
+      event.preventDefault();
+      // Drop lands after whichever block is under the pointer.
+      const under = document.elementFromPoint(event.clientX, event.clientY)?.closest?.(".block");
+      const afterBlock = under && bodyEl.contains(under) ? under : bodyEl.lastElementChild;
+      savedTextRange = null;
+      Promise.all(files.map(fileToDataUrl)).then((urls) => insertImagesFromDataUrls(urls, afterBlock));
+      return;
+    }
     event.preventDefault();
   }
 
   function handleBodyDragEnd() {
-    dragState?.el.classList.remove("dragging");
+    if (!dragState) return;
+    dragState.el.classList.remove("dragging");
     dragState = null;
     finishBodyChange();
   }
@@ -2188,7 +3008,124 @@
         </svg>
       </button>
 
+      <span class="toolbar-sep" aria-hidden="true"></span>
+
+      <!-- Indent / outdent the focused checklist or bullet row (Tab / Shift+Tab). -->
+      <button
+        type="button"
+        class="icon-btn"
+        title="Outdent (Shift+Tab)"
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => indentActive(-1)}
+      >
+        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="11" y1="6" x2="21" y2="6" />
+          <line x1="11" y1="12" x2="21" y2="12" />
+          <line x1="11" y1="18" x2="21" y2="18" />
+          <polyline points="7 8 3 12 7 16" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="icon-btn"
+        title="Indent (Tab)"
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => indentActive(1)}
+      >
+        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="11" y1="6" x2="21" y2="6" />
+          <line x1="11" y1="12" x2="21" y2="12" />
+          <line x1="11" y1="18" x2="21" y2="18" />
+          <polyline points="3 8 7 12 3 16" />
+        </svg>
+      </button>
+
+      <!-- Highlighter: select text, pick a color. -->
+      <div class="hl-wrap">
+        <button
+          type="button"
+          class="icon-btn"
+          class:active={hlMenuOpen}
+          title="Highlight (Ctrl+Shift+H)"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => (hlMenuOpen = !hlMenuOpen)}
+        >
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m9 11-6 6v3h9l3-3" />
+            <path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4" />
+          </svg>
+          <span class="hl-underline" aria-hidden="true"></span>
+        </button>
+        {#if hlMenuOpen}
+          <div class="hl-menu" role="menu">
+            {#each HL_COLORS as c (c.id)}
+              <button
+                type="button"
+                class="hl-swatch"
+                style:background={c.swatch}
+                title={c.label}
+                onmousedown={(e) => e.preventDefault()}
+                onclick={() => applyHighlight(c.id)}
+              ></button>
+            {/each}
+            <button
+              type="button"
+              class="hl-swatch hl-none"
+              title="Remove highlight"
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => applyHighlight(null)}
+            >None</button>
+          </div>
+        {/if}
+      </div>
+
+      <button
+        type="button"
+        class="icon-btn"
+        title="Add image (or paste / drop one in)"
+        onmousedown={(e) => e.preventDefault()}
+        onclick={pickNoteImages}
+      >
+        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="18" height="18" rx="2.5" />
+          <circle cx="8.5" cy="8.5" r="1.6" />
+          <path d="m21 15-5-5L5 21" />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        title="Timer"
+        onclick={() => onToggleTimer?.()}
+      >
+        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="13" r="8" />
+          <path d="M12 9v4l2.5 2.5M9.5 2h5M12 2v3" />
+        </svg>
+      </button>
+
+      {#if imageError}
+        <span class="toolbar-error">{imageError}</span>
+      {/if}
+
       <div class="toolbar-right">
+        <button
+          type="button"
+          class="icon-btn"
+          class:active={$stickerBookOpen}
+          title="Sticker book"
+          onclick={() => stickerBookOpen.update((v) => !v)}
+        >
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M15.5 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z" />
+            <path d="M15 3v6h6" />
+            <path d="M9 14.5c.8 1 2.2 1.5 3.5 1.5" />
+            <circle cx="9" cy="11" r="0.6" fill="currentColor" />
+            <circle cx="13" cy="11" r="0.6" fill="currentColor" />
+          </svg>
+        </button>
+
         <button
           type="button"
           class="icon-btn"
@@ -2221,7 +3158,14 @@
       </div>
   </div>
 
-  <div class="scroll-area">
+  <div class="scroll-area" bind:this={scrollAreaEl}>
+  <StickerLayer
+    items={noteStickers}
+    freshId={$freshPlacementId}
+    onResize={resizeSticker}
+    onRotate={rotateSticker}
+    onRemove={removePlacement}
+  />
   <div class="title-wrap">
     <div class="highlight-layer" aria-hidden="true">
       {#each titleHighlights as hl (hl.idx)}
@@ -2248,6 +3192,7 @@
   <div class="tags-row">
     {#each tags as tag, index}
       <span class="tag-chip">
+        <i class="tag-color-dot" style:background={tagColor(tag, tagColors)}></i>
         {tag}
         <button
           type="button"
@@ -2282,7 +3227,9 @@
       onpaste={handleBodyPaste}
       onchange={handleBodyChange}
       onfocusin={handleBodyFocusIn}
+      onfocusout={handleBodyFocusOut}
       onclick={handleBodyContainerClick}
+      onpointerdown={handleBodyPointerDown}
       ondragstart={handleBodyDragStart}
       ondragenter={handleBodyDragEnter}
       ondragover={handleBodyDragOver}
@@ -2299,6 +3246,36 @@
     </div>
   {/if}
 </div>
+
+{#if duePicker}
+  <div class="due-backdrop" role="presentation" onclick={() => (duePicker = null)}></div>
+  <div
+    class="due-picker"
+    role="dialog"
+    tabindex="-1"
+    style="left: {duePicker.left}px; top: {duePicker.top}px"
+    onkeydown={handleDuePickerKeydown}
+  >
+    <p class="due-picker-title">Due date</p>
+    <div class="due-quick">
+      <button type="button" onclick={() => quickDue(0)}>Today</button>
+      <button type="button" onclick={() => quickDue(1)}>Tomorrow</button>
+      <button type="button" onclick={() => quickDue(7)}>Next week</button>
+    </div>
+    <div class="due-inputs">
+      <input type="date" bind:value={duePicker.date} />
+      <input type="time" step="900" bind:value={duePicker.time} />
+    </div>
+    <p class="due-hint">Leave the time empty for an all-day task. Tip: type <code>@fri 3pm</code> at the end of an item.</p>
+    <div class="due-actions">
+      {#if duePicker.row.dataset.due}
+        <button type="button" class="due-clear" onclick={() => applyDue(null)}>Remove</button>
+      {/if}
+      <span class="due-spacer"></span>
+      <button type="button" class="due-done" onclick={applyDuePickerValue}>Set</button>
+    </div>
+  </div>
+{/if}
 
 {#if templateModalStep === "confirm"}
   <div
@@ -2472,6 +3449,51 @@
       </div>
 
       <div class="settings-section">
+        <p class="settings-label">Reminders</p>
+        <label class="settings-check">
+          <input type="checkbox" checked={remPrefs.on} onchange={(e) => setRem("on", e.currentTarget.checked)} />
+          <span>Remind me about events and timed tasks</span>
+        </label>
+        <div class="settings-row-inline">
+          <span class="settings-sub">Default for new events</span>
+          <select
+            class="settings-select"
+            value={String(remPrefs.defaultMin)}
+            onchange={(e) => setRem("defaultMin", Number(e.currentTarget.value))}
+            disabled={!remPrefs.on}
+          >
+            {#each DEFAULT_CHOICES as o}
+              <option value={String(o.m)}>{o.m < 0 ? "No reminder" : o.m === 0 ? "At start" : `${o.label} before`}</option>
+            {/each}
+          </select>
+        </div>
+        <label class="settings-check">
+          <input type="checkbox" checked={remPrefs.sound} disabled={!remPrefs.on} onchange={(e) => setRem("sound", e.currentTarget.checked)} />
+          <span>Play a chime</span>
+        </label>
+        <label class="settings-check">
+          <input type="checkbox" checked={remPrefs.os} disabled={!remPrefs.on} onchange={(e) => setRem("os", e.currentTarget.checked)} />
+          <span>Windows notification when OverNote isn't in front</span>
+        </label>
+        <label class="settings-check">
+          <input type="checkbox" checked={remPrefs.pet} disabled={!remPrefs.on} onchange={(e) => setRem("pet", e.currentTarget.checked)} />
+          <span>Let my Holo-Pet announce them</span>
+        </label>
+        <label class="settings-check">
+          <input type="checkbox" checked={remPrefs.tray} onchange={(e) => setRem("tray", e.currentTarget.checked)} />
+          <span>Keep running in the system tray when I close the window</span>
+        </label>
+        <button type="button" class="settings-btn" onclick={testReminder}>Test a reminder</button>
+        {#if remTestStatus}
+          <p class="settings-hint">{remTestStatus}</p>
+        {/if}
+        <p class="settings-hint">
+          Reminders only fire while OverNote is running. With the tray option on, closing the window hides it
+          instead of quitting — use the tray icon's Quit to exit for real.
+        </p>
+      </div>
+
+      <div class="settings-section">
         <p class="settings-label">Manage tags</p>
         {#if allTags.length === 0}
           <p class="settings-empty">No tags yet.</p>
@@ -2494,6 +3516,13 @@
                     Cancel
                   </button>
                 {:else}
+                  <label class="manage-tag-color" style:background={tagColor(tag, tagColors)} title="Tag color (used in notes and the Planner)">
+                    <input
+                      type="color"
+                      value={tagColor(tag, tagColors)}
+                      onchange={(e) => onSetTagColor?.(tag, e.currentTarget.value)}
+                    />
+                  </label>
                   <span class="manage-name">{tag}</span>
                   <button type="button" class="manage-btn" onclick={() => startTagEdit(tag)}>
                     Rename
@@ -2717,6 +3746,22 @@
               class="manage-input custom-pet-saying-input"
               rows="3"
               bind:value={editPetDraft.sayings.played}
+            ></textarea>
+          </label>
+          <label class="custom-pet-saying-label">
+            When hungry (asking to be fed)
+            <textarea
+              class="manage-input custom-pet-saying-input"
+              rows="3"
+              bind:value={editPetDraft.sayings.hungry}
+            ></textarea>
+          </label>
+          <label class="custom-pet-saying-label">
+            When bored (asking to play)
+            <textarea
+              class="manage-input custom-pet-saying-input"
+              rows="3"
+              bind:value={editPetDraft.sayings.bored}
             ></textarea>
           </label>
         </div>
@@ -3870,6 +4915,44 @@
     border: 1px solid rgba(255, 255, 255, 0.25);
   }
 
+  .settings-check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 7px 0;
+    font-size: 0.84rem;
+    color: #d6d6d6;
+    cursor: pointer;
+  }
+
+  .settings-check input {
+    accent-color: var(--accent, #0f8983);
+    cursor: pointer;
+  }
+
+  .settings-row-inline {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 7px 0;
+  }
+
+  .settings-sub {
+    font-size: 0.84rem;
+    color: #d6d6d6;
+  }
+
+  .settings-select {
+    padding: 4px 8px;
+    border-radius: 7px;
+    border: 1px solid #333;
+    background: #161616;
+    color: #e6e6e6;
+    font: inherit;
+    font-size: 0.82rem;
+    color-scheme: dark;
+  }
+
   .settings-hint {
     margin: 8px 0 0;
     font-size: 0.72rem;
@@ -4260,5 +5343,386 @@
 
   .undo-btn:hover {
     background: var(--accent-hover);
+  }
+  /* ---- Tag colors ---- */
+  .tag-color-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .manage-tag-color {
+    position: relative;
+    flex-shrink: 0;
+    width: 14px;
+    height: 14px;
+    border-radius: 4px;
+    overflow: hidden;
+    cursor: pointer;
+  }
+
+  .manage-tag-color input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  /* ---- Checklist due dates ---- */
+  :global(.body-editor .due-chip) {
+    flex-shrink: 0;
+    align-self: flex-start;
+    margin-top: 2px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent-text);
+    font-size: 0.72rem;
+    font-family: inherit;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: opacity 0.15s, background 0.15s;
+  }
+
+  :global(.body-editor .due-chip:hover) {
+    background: color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+
+  :global(.body-editor .due-chip.empty) {
+    opacity: 0;
+    border-color: transparent;
+    background: transparent;
+    filter: grayscale(1);
+  }
+
+  :global(.body-editor .check-item:hover .due-chip.empty),
+  :global(.body-editor .check-item:focus-within .due-chip.empty) {
+    opacity: 0.55;
+  }
+
+  :global(.body-editor .due-chip.overdue) {
+    border-color: #ff5a5a;
+    background: rgba(255, 90, 90, 0.14);
+    color: #ff8a8a;
+  }
+
+  :global(.body-editor .check-item.checked .due-chip) {
+    opacity: 0.5;
+  }
+
+  :global(.body-editor .due-chip.just-set) {
+    animation: due-chip-pop 0.5s ease;
+  }
+
+  @keyframes due-chip-pop {
+    0% { transform: scale(0.7); }
+    60% { transform: scale(1.15); }
+    100% { transform: scale(1); }
+  }
+
+  .due-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+  }
+
+  .due-picker {
+    position: fixed;
+    z-index: 71;
+    width: 250px;
+    box-sizing: border-box;
+    padding: 12px;
+    border-radius: 12px;
+    border: 1px solid #333;
+    background: #1f1f1f;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    color: #e6e6e6;
+    outline: none;
+  }
+
+  .due-picker-title {
+    margin: 0 0 8px;
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: #999;
+  }
+
+  .due-quick {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 8px;
+  }
+
+  .due-quick button {
+    flex: 1;
+    padding: 5px 0;
+    border-radius: 6px;
+    border: 1px solid #333;
+    background: #262626;
+    color: #ddd;
+    font-size: 0.74rem;
+    cursor: pointer;
+  }
+
+  .due-quick button:hover {
+    border-color: var(--accent);
+  }
+
+  .due-inputs {
+    display: flex;
+    gap: 6px;
+  }
+
+  .due-inputs input {
+    flex: 1;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 5px 6px;
+    border-radius: 6px;
+    border: 1px solid #333;
+    background: #161616;
+    color: #e6e6e6;
+    font: inherit;
+    font-size: 0.78rem;
+    color-scheme: dark;
+  }
+
+  .due-hint {
+    margin: 8px 0 0;
+    font-size: 0.68rem;
+    color: #777;
+    line-height: 1.35;
+  }
+
+  .due-hint code {
+    color: var(--accent-text);
+  }
+
+  .due-actions {
+    display: flex;
+    align-items: center;
+    margin-top: 10px;
+  }
+
+  .due-spacer {
+    flex: 1;
+  }
+
+  .due-clear {
+    border: none;
+    background: none;
+    color: #ff7a7a;
+    font-size: 0.78rem;
+    cursor: pointer;
+  }
+
+  .due-done {
+    padding: 5px 14px;
+    border: none;
+    border-radius: 6px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  /* ---- Toolbar additions ---- */
+  .toolbar-sep {
+    width: 1px;
+    height: 18px;
+    margin: 0 4px;
+    background: #333;
+    align-self: center;
+  }
+
+  .toolbar-error {
+    align-self: center;
+    font-size: 0.75rem;
+    color: #ff8a8a;
+  }
+
+  .hl-wrap {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .hl-underline {
+    position: absolute;
+    left: 7px;
+    right: 7px;
+    bottom: 4px;
+    height: 3px;
+    border-radius: 2px;
+    background: #ffd84d;
+    pointer-events: none;
+  }
+
+  .hl-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 30;
+    display: flex;
+    gap: 6px;
+    padding: 7px 8px;
+    border-radius: 10px;
+    border: 1px solid #333;
+    background: #1f1f1f;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  }
+
+  .hl-swatch {
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    cursor: pointer;
+    transition: transform 0.1s;
+  }
+
+  .hl-swatch:hover {
+    transform: scale(1.18);
+    border-color: #fff;
+  }
+
+  .hl-none {
+    width: auto;
+    padding: 0 8px;
+    border-radius: 10px;
+    background: #2a2a2a;
+    color: #aaa;
+    font-size: 0.7rem;
+    line-height: 1;
+  }
+
+  /* ---- Highlighted text ---- */
+  :global(.body-editor .text-hl) {
+    --hl: #ffd84d;
+    background: color-mix(in srgb, var(--hl) 42%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--hl) 25%, transparent);
+    border-radius: 3px;
+    padding: 0 1px;
+  }
+  :global(.body-editor .text-hl[data-c="g"]) { --hl: #5fe3a1; }
+  :global(.body-editor .text-hl[data-c="p"]) { --hl: #ff8fc7; }
+  :global(.body-editor .text-hl[data-c="b"]) { --hl: #7cc4ff; }
+  :global(.body-editor .text-hl[data-c="a"]) { --hl: var(--accent); }
+
+  /* ---- Image blocks ---- */
+  :global(.body-editor .image-block) {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+    margin: 8px 0 8px -18px;
+  }
+
+  :global(.body-editor .image-block > .drag-handle) {
+    margin-top: 6px;
+    opacity: 0;
+    transition: opacity 0.15s;
+  }
+
+  :global(.body-editor .image-block:hover > .drag-handle) {
+    opacity: 1;
+  }
+
+  :global(.body-editor .image-frame) {
+    position: relative;
+    flex: 0 1 auto;
+    max-width: calc(100% - 16px);
+    min-width: 60px;
+    min-height: 40px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.03);
+  }
+
+  :global(.body-editor .image-frame.missing)::after {
+    content: "Image missing";
+    display: block;
+    padding: 14px;
+    font-size: 0.8rem;
+    color: #777;
+  }
+
+  :global(.body-editor .note-image) {
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: 10px;
+    user-select: none;
+  }
+
+  :global(.body-editor .image-block:hover .note-image),
+  :global(.body-editor .image-block.resizing .note-image) {
+    outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+    outline-offset: 2px;
+  }
+
+  :global(.body-editor .image-tools) {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    display: flex;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 8px;
+    background: rgba(15, 15, 15, 0.82);
+    backdrop-filter: blur(4px);
+    opacity: 0;
+    transition: opacity 0.15s;
+  }
+
+  :global(.body-editor .image-block:hover .image-tools) {
+    opacity: 1;
+  }
+
+  :global(.body-editor .image-tool) {
+    min-width: 26px;
+    height: 24px;
+    padding: 0 6px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #ddd;
+    font-size: 0.72rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  :global(.body-editor .image-tool:hover) {
+    background: var(--accent);
+    color: #fff;
+  }
+
+  :global(.body-editor .image-delete:hover) {
+    background: #c62828;
+  }
+
+  :global(.body-editor .image-resize) {
+    position: absolute;
+    right: -6px;
+    bottom: -6px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 2px solid var(--surface-main, #1e1e1e);
+    cursor: nwse-resize;
+    opacity: 0;
+    transition: opacity 0.15s;
+  }
+
+  :global(.body-editor .image-block:hover .image-resize),
+  :global(.body-editor .image-block.resizing .image-resize) {
+    opacity: 1;
   }
 </style>
